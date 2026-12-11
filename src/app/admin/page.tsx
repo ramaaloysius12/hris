@@ -59,6 +59,7 @@ export default async function AdminDashboardPage() {
       hrWhatsapp={hrWhatsapp}
       jobs={jobs}
       applicants={applicants}
+      whatsappConfigured={Boolean(process.env.WHATSAPP_APP_SECRET && process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_VERIFY_TOKEN && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY))}
       loadError={loadError}
     />
   );

@@ -27,8 +27,6 @@ const quickApplySchema = z.object({
     .refine(isSingleJobTitle, SINGLE_POSITION_ERROR),
   full_name: singleLine("Nama lengkap", 100),
   major: singleLine("Jurusan", 100),
-  email: emailSchema,
-  whatsapp_number: phoneSchema,
 });
 
 export type QuickApplyInput = {
@@ -36,8 +34,6 @@ export type QuickApplyInput = {
   job_title: string;
   full_name: string;
   major: string;
-  email: string;
-  whatsapp_number: string;
 };
 
 export async function submitQuickApplicationAction(
@@ -97,28 +93,13 @@ export async function submitQuickApplicationAction(
         message: "Nama posisi telah diperbarui. Muat ulang halaman, lalu pilih kembali satu posisi yang ingin dilamar.",
       };
     }
-    // Save before redirecting. The RPC validates the job again, writes only a
-    // pending WhatsApp record, and never exposes another candidate's data.
-    const { error: archiveError } = await supabase.rpc("record_whatsapp_application", {
-      p_job_id: parsed.data.job_id,
-      p_job_title: jobTitle,
-      p_full_name: parsed.data.full_name,
-      p_email: parsed.data.email,
-      p_whatsapp_number: parsed.data.whatsapp_number,
-      p_major: parsed.data.major,
-    });
-    if (archiveError) {
-      console.error("[submitQuickApplicationAction:archive]", archiveError.code);
-      return { success: false, message: "Data lamaran belum tersimpan. Silakan coba kembali atau hubungi HRD." };
-    }
   } catch {
     console.error("[submitQuickApplicationAction:job] Lowongan belum dapat diperiksa.");
     return { success: false, message: "Lowongan belum dapat diperiksa. Silakan coba lagi." };
   }
 
   const companyName = process.env.NEXT_PUBLIC_COMPANY_NAME?.trim() || "CV Kunikita Persada";
-  const { full_name: fullName, major, email, whatsapp_number } = parsed.data;
-  revalidateApplications();
+  const { full_name: fullName, major } = parsed.data;
   const message = `Yth. Bapak/Ibu HRD
 ${companyName}
 
@@ -128,8 +109,6 @@ Saya bermaksud mengajukan lamaran pekerjaan di ${companyName} dengan data sebaga
 
 Nama lengkap: ${fullName}
 Jurusan: ${major}
-Email: ${email}
-WhatsApp: +${whatsapp_number}
 Posisi yang dilamar: ${jobTitle}
 
 Saya bersedia mengikuti proses seleksi sesuai ketentuan perusahaan. Saya siap mengirimkan CV dan dokumen pendukung yang diperlukan melalui WhatsApp ini.
@@ -141,7 +120,7 @@ ${fullName}`;
 
   return {
     success: true,
-    message: "Data tercatat. Periksa pesan lalu tekan Kirim di WhatsApp.",
+    message: "Periksa pesan lalu tekan Kirim di WhatsApp.",
     data: { whatsappUrl: `https://wa.me/${phone}?text=${encodeURIComponent(message)}` },
   };
 }

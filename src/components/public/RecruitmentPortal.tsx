@@ -29,7 +29,7 @@ type SortOrder = "newest" | "title" | "deadline";
 
 const STEPS = [
   { number: "01", title: "Temukan posisimu", description: "Jelajahi lowongan dan baca kualifikasi yang sesuai dengan minat serta kemampuanmu.", icon: Search },
-  { number: "02", title: "Perkenalkan dirimu", description: "Isi nama lengkap, jurusan, email, dan nomor WhatsApp. Pesan lamaran akan disiapkan sesuai posisi pilihanmu.", icon: UserRound },
+  { number: "02", title: "Perkenalkan dirimu", description: "Isi nama lengkap dan jurusan. Pesan lamaran akan disiapkan sesuai posisi pilihanmu.", icon: UserRound },
   { number: "03", title: "Lanjutkan di WhatsApp", description: "Periksa pesan, tekan Kirim, lalu lampirkan CV dan dokumen pendukung langsung ke HRD.", icon: MessageCircle },
 ];
 
@@ -56,8 +56,6 @@ export function RecruitmentPortal({ jobs, companyName, hrWhatsapp, loadError }: 
   const [applyJob, setApplyJob] = useState<JobOpening | null>(null);
   const [applicantName, setApplicantName] = useState("");
   const [applicantMajor, setApplicantMajor] = useState("");
-  const [applicantEmail, setApplicantEmail] = useState("");
-  const [applicantPhone, setApplicantPhone] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
@@ -161,8 +159,6 @@ export function RecruitmentPortal({ jobs, companyName, hrWhatsapp, loadError }: 
         job_title: applyJob.title,
         full_name: applicantName,
         major: applicantMajor,
-        email: applicantEmail,
-        whatsapp_number: applicantPhone,
       });
       if (!result.success || !result.data?.whatsappUrl) {
         setApplyError(result.message || "Pesan lamaran belum dapat disiapkan. Silakan coba lagi.");
@@ -342,7 +338,7 @@ export function RecruitmentPortal({ jobs, companyName, hrWhatsapp, loadError }: 
         </section>
 
         <section id="pertanyaan" className="scroll-mt-28 px-5 py-14 sm:px-8 sm:py-20 lg:px-10"><div className="mx-auto grid max-w-7xl gap-8 lg:grid-cols-[0.8fr_1.2fr] lg:gap-20"><div><p className="text-[10px] font-bold uppercase tracking-[0.22em] text-brand-600 sm:text-xs">Sebelum melangkah</p><h2 className="mt-3 text-3xl font-semibold leading-tight tracking-[-0.045em] sm:text-[36px]">Masih ada<br className="hidden lg:block" /> pertanyaan?</h2><p className="mt-4 max-w-sm text-sm leading-6 text-[#777469]">Beberapa hal yang perlu kamu ketahui sebelum mengirimkan lamaran.</p>{contactUrl && <a href={contactUrl} target="_blank" rel="noopener noreferrer" className="mt-6 inline-flex items-center gap-2 text-sm font-semibold text-brand-600 hover:underline">Tanyakan kepada HRD <ArrowUpRight className="h-4 w-4" aria-hidden="true" /></a>}</div><div className="divide-y divide-[#e0dbd0] border-y border-[#e0dbd0]">{[
-          { question: "Apakah saya perlu membuat akun?", answer: "Tidak. Pilih lowongan yang sesuai, isi nama lengkap, jurusan, email, dan nomor WhatsApp, lalu lanjutkan lamaran melalui WhatsApp HRD." },
+          { question: "Apakah saya perlu membuat akun?", answer: "Tidak. Pilih lowongan yang sesuai, isi nama lengkap dan jurusan, lalu lanjutkan lamaran melalui WhatsApp HRD." },
           { question: "Bagaimana cara mengirim CV dan dokumen?", answer: "Setelah WhatsApp terbuka, periksa pesan lamaran dan tekan Kirim. Lampirkan CV serta dokumen pendukung langsung di percakapan WhatsApp tersebut." },
           { question: "Apakah pesan lamaran langsung terkirim?", answer: "Pesan disiapkan secara otomatis, tetapi belum dikirim. Kamu dapat memeriksa atau menyuntingnya di WhatsApp sebelum menekan Kirim." },
           { question: "Bagaimana jika belum ada posisi yang sesuai?", answer: "Kunjungi halaman ini secara berkala untuk melihat lowongan terbaru. Kamu juga dapat menghubungi HRD untuk menanyakan informasi rekrutmen." },
@@ -363,21 +359,11 @@ export function RecruitmentPortal({ jobs, companyName, hrWhatsapp, loadError }: 
           <fieldset disabled={isSubmitting} className="min-w-0 space-y-5"><legend className="sr-only">Data pelamar</legend>
             <div><label htmlFor="applicant-full-name" className="text-xs font-semibold">Nama lengkap <span className="text-brand-600" aria-hidden="true">*</span></label><div className="relative mt-2"><UserRound className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9b9284]" aria-hidden="true" /><input id="applicant-full-name" name="full_name" type="text" autoComplete="name" required minLength={2} maxLength={100} value={applicantName} onChange={(event) => { setApplicantName(event.target.value); setPreparedUrl(null); }} aria-invalid={Boolean(fieldErrors.full_name)} aria-describedby={fieldErrors.full_name ? "applicant-name-error" : undefined} placeholder="Nama lengkap sesuai identitas" className="h-12 w-full rounded-xl border border-[#ded8cc] bg-white pl-10 pr-4 text-sm placeholder:text-[#aaa296] focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-100" /></div>{fieldErrors.full_name && <p id="applicant-name-error" className="mt-1.5 text-xs text-red-700">{fieldErrors.full_name[0]}</p>}</div>
             <div><label htmlFor="applicant-major" className="text-xs font-semibold">Jurusan <span className="text-brand-600" aria-hidden="true">*</span></label><div className="relative mt-2"><GraduationCap className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9b9284]" aria-hidden="true" /><input id="applicant-major" name="major" type="text" required minLength={2} maxLength={100} value={applicantMajor} onChange={(event) => { setApplicantMajor(event.target.value); setPreparedUrl(null); }} aria-invalid={Boolean(fieldErrors.major)} aria-describedby={fieldErrors.major ? "applicant-major-error" : "applicant-major-hint"} placeholder="Contoh: Teknik Komputer dan Jaringan" className="h-12 w-full rounded-xl border border-[#ded8cc] bg-white pl-10 pr-4 text-sm placeholder:text-[#aaa296] focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-100" /></div>{fieldErrors.major ? <p id="applicant-major-error" className="mt-1.5 text-xs text-red-700">{fieldErrors.major[0]}</p> : <p id="applicant-major-hint" className="mt-1.5 text-[11px] text-[#93897a]">Isi sesuai jurusan atau bidang pendidikan terakhir Anda.</p>}</div>
-            <div>
-              <label htmlFor="applicant-email" className="text-xs font-semibold">Email *</label>
-              <input id="applicant-email" name="email" type="email" autoComplete="email" required maxLength={254} value={applicantEmail} onChange={(event) => { setApplicantEmail(event.target.value); setPreparedUrl(null); }} aria-invalid={Boolean(fieldErrors.email)} aria-describedby={fieldErrors.email ? "applicant-email-error" : undefined} placeholder="nama@email.com" className="mt-2 h-12 w-full rounded-xl border border-[#ded8cc] bg-white px-4 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-100" />
-              {fieldErrors.email && <p id="applicant-email-error" className="mt-1.5 text-xs text-red-700">{fieldErrors.email[0]}</p>}
-            </div>
-            <div>
-              <label htmlFor="applicant-phone" className="text-xs font-semibold">Nomor WhatsApp *</label>
-              <input id="applicant-phone" name="whatsapp_number" type="tel" autoComplete="tel" required maxLength={40} value={applicantPhone} onChange={(event) => { setApplicantPhone(event.target.value); setPreparedUrl(null); }} aria-invalid={Boolean(fieldErrors.whatsapp_number)} aria-describedby={fieldErrors.whatsapp_number ? "applicant-phone-error" : undefined} placeholder="08xxxxxxxxxx" className="mt-2 h-12 w-full rounded-xl border border-[#ded8cc] bg-white px-4 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-100" />
-              {fieldErrors.whatsapp_number && <p id="applicant-phone-error" className="mt-1.5 text-xs text-red-700">{fieldErrors.whatsapp_number[0]}</p>}
-            </div>
           </fieldset>
-          <div className="mt-5 flex items-start gap-2.5 rounded-xl bg-[#f4f5ef] p-3.5"><FileText className="mt-0.5 h-4 w-4 shrink-0 text-[#788268]" aria-hidden="true" /><p className="text-xs leading-5 text-[#737b65]">Dengan melanjutkan, data Anda akan dicatat oleh HRD untuk proses rekrutmen, termasuk jika pesan belum dikirim. Periksa lalu tekan <strong>Kirim</strong> di WhatsApp. CV dan dokumen dilampirkan langsung di chat.</p></div>
+          <div className="mt-5 flex items-start gap-2.5 rounded-xl bg-[#f4f5ef] p-3.5"><FileText className="mt-0.5 h-4 w-4 shrink-0 text-[#788268]" aria-hidden="true" /><p className="text-xs leading-5 text-[#737b65]">Nama, jurusan, posisi dan nomor pengirim yang tersedia digunakan HRD untuk proses rekrutmen setelah pesan diterima. Periksa lalu tekan <strong>Kirim</strong> di WhatsApp. CV dan dokumen dilampirkan langsung di chat.</p></div>
           {applyError && <p role="alert" className="mt-4 rounded-xl border border-red-100 bg-red-50 p-3 text-xs leading-5 text-red-700">{applyError}</p>}
-          {preparedUrl && <p role="status" className="mt-4 text-xs leading-5 text-[#66764d]">Data sudah tercatat. Jika WhatsApp belum terbuka, <a href={preparedUrl} className="font-semibold underline underline-offset-2">buka melalui tautan ini</a>.</p>}
-          <button type="submit" disabled={isSubmitting} className="mt-6 inline-flex w-full items-center justify-center gap-2.5 rounded-full bg-brand-600 px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-brand-700 disabled:cursor-wait disabled:opacity-60">{isSubmitting ? <><Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />Menyimpan data...</> : <><MessageCircle className="h-4 w-4" aria-hidden="true" />Lanjut ke WhatsApp <ArrowUpRight className="h-4 w-4" aria-hidden="true" /></>}</button>
+          {preparedUrl && <p role="status" className="mt-4 text-xs leading-5 text-[#66764d]">Pesan lamaran sudah siap. Jika WhatsApp belum terbuka, <a href={preparedUrl} className="font-semibold underline underline-offset-2">buka melalui tautan ini</a>.</p>}
+          <button type="submit" disabled={isSubmitting} className="mt-6 inline-flex w-full items-center justify-center gap-2.5 rounded-full bg-brand-600 px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-brand-700 disabled:cursor-wait disabled:opacity-60">{isSubmitting ? <><Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />Menyiapkan pesan...</> : <><MessageCircle className="h-4 w-4" aria-hidden="true" />Lanjut ke WhatsApp <ArrowUpRight className="h-4 w-4" aria-hidden="true" /></>}</button>
           <p className="mt-3 text-center text-[10px] leading-4 text-[#9b9487]">Semua kolom bertanda * wajib diisi.</p>
         </form>}
       </Modal>

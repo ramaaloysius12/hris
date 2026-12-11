@@ -3,12 +3,13 @@
 import { useEffect, useMemo, useState, useTransition, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { createClient as createRealtimeClient } from "@/lib/supabase/client";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { toast } from "sonner";
 import {
   AlertCircle, ArrowDownToLine, ArrowRight, ArrowUpRight, BriefcaseBusiness,
-  CalendarDays, Check, CheckCircle2, CircleHelp, ClipboardList, Clock3, ExternalLink, RefreshCw,
+  CalendarDays, Check, CircleHelp, ClipboardList, Clock3, ExternalLink, RefreshCw,
   LayoutDashboard, Loader2, LogOut, Mail, MapPin, MessageCircle, Pencil,
   Plus, Power, Search, ShieldCheck, SlidersHorizontal, Trash2, Users,
 } from "lucide-react";
@@ -31,6 +32,7 @@ interface AdminDashboardProps {
   jobs: JobOpening[];
   applicants?: ApplicantRecord[];
   loadError?: string;
+  whatsappConfigured?: boolean;
 }
 
 type DashboardTab = "overview" | "jobs" | "applicants" | "status";
@@ -44,11 +46,13 @@ const DEFAULT_JOB: JobInput = {
 const NAV_ITEMS = [
   { id: "overview" as const, label: "Ringkasan", icon: LayoutDashboard },
   { id: "jobs" as const, label: "Lowongan", icon: BriefcaseBusiness },
-  { id: "applicants" as const, label: "Arsip pelamar", icon: Users },
-  { id: "status" as const, label: "Status lamaran", icon: ClipboardList },
+  { id: "applicants" as const, label: "Arsip Pelamar", icon: Users },
+  { id: "status" as const, label: "Status Lamaran", icon: ClipboardList },
 ];
 const MANUAL_INITIAL: ManualApplicantInput = { full_name: "", job_title: "", email: "", whatsapp_number: "", status: "pending" };
-const SOURCE_LABELS = { existing: "Arsip lama", whatsapp: "Klik WhatsApp", manual: "Input HRD" };
+function sourceLabel(item: ApplicantRecord) {
+  return item.received_whatsapp ? "Pesan WhatsApp diterima" : item.source === "whatsapp" ? "Klik WhatsApp (lama)" : item.source === "manual" ? "Input HRD" : "Arsip lama";
+}
 const STATUS_GROUPS: Record<string, string[]> = {
   new: ["baru", "pending"], process: ["diproses", "screening"],
   interview: ["interview"], offered: ["offered"], accepted: ["diterima", "hired"],
@@ -73,10 +77,12 @@ function ErrorText({ name, message }: { name: string; message?: string }) {
   return message ? <p id={`job-${name}-error`} className="mt-1.5 text-xs leading-5 text-red-700">{message}</p> : null;
 }
 
-export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicants = [], loadError }: AdminDashboardProps) {
+export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicants = [], loadError, whatsappConfigured = false }: AdminDashboardProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [activeTab, setActiveTab] = useState<DashboardTab>("overview");
+  const [manualOpen, setManualOpen] = useState(false);
+  const [live, setLive] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<JobFilter>("all");
   const [applicantSearch, setApplicantSearch] = useState("");
@@ -104,11 +110,59 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
     return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
   }, [router, isPending, isModalOpen, deleteTarget]);
 
+  useEffect(() => {
+    try {
+      const db = createRealtimeClient();
+      let active = true;
+
+      const refresh = () => {
+        if (active) router.refresh();
+      };
+
+      const channel = db.channel("hrd-archive-live")
+        .on("postgres_changes", {
+          event: "INSERT",
+          schema: "public",
+          table: "whatsapp_applications"
+        }, refresh)
+        .on("postgres_changes", {
+          event: "UPDATE",
+          schema: "public",
+          table: "whatsapp_applications"
+        }, refresh)
+        .on("postgres_changes", {
+          event: "INSERT",
+          schema: "public",
+          table: "applications"
+        }, refresh)
+        .on("postgres_changes", {
+          event: "UPDATE",
+          schema: "public",
+          table: "applications"
+        }, refresh)
+        .subscribe(status => {
+          if (active) {
+            setLive(status === "SUBSCRIBED");
+            if (status === "SUBSCRIBED") refresh();
+          }
+        });
+
+      return () => {
+        active = false;
+        void db.removeChannel(channel);
+      };
+
+    } catch {
+      /* Existing 15-second refresh remains as fallback. */
+    }
+  }, [router]);
+
   const stats = useMemo(() => ({
     total: jobs.length,
     active: jobs.filter((job) => job.is_active && (!job.deadline || job.deadline.slice(0, 10) >= today)).length,
     applicants: applicants.length,
     newApplicants: applicants.filter((item) => ["baru", "pending"].includes(item.status)).length,
+    interview: applicants.filter((item) => item.status === "interview").length,
   }), [jobs, applicants, today]);
 
   const filteredJobs = useMemo(() => {
@@ -197,7 +251,7 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
 
   function saveManual(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    performMutation(() => createManualApplicantAction(manual), () => { setManual(MANUAL_INITIAL); setApplicantSearch(""); setApplicantFilter("all"); });
+    performMutation(() => createManualApplicantAction(manual), () => { setManual(MANUAL_INITIAL); setManualOpen(false); setApplicantSearch(""); setApplicantFilter("all"); });
   }
 
   function handleLogout() {
@@ -211,8 +265,8 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
   function exportApplicants() {
     if (!filteredApplicants.length) return;
     const rows = [
-      ["Nama lengkap", "Posisi", "Email", "WhatsApp", "Status", "Tanggal tercatat", "Sumber"],
-      ...filteredApplicants.map((item) => [item.full_name, item.job_title, item.email, item.whatsapp_number, APPLICATION_STATUS_LABELS[item.status] || item.status, formatDateID(item.created_at), SOURCE_LABELS[item.source ?? "existing"]]),
+      ["Nama lengkap", "Posisi", "Jurusan", "Email", "WhatsApp", "Status", "Tanggal tercatat", "Sumber"],
+      ...filteredApplicants.map((item) => [item.full_name, item.job_title, item.major, item.email, item.whatsapp_number, APPLICATION_STATUS_LABELS[item.status] || item.status, formatDateID(item.created_at), sourceLabel(item)]),
     ];
     const blob = new Blob(["\uFEFF", rows.map((row) => row.map(csvCell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -234,20 +288,20 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
   const currentTitle = activeTab === "overview" ? "Ringkasan" : activeTab === "jobs" ? "Kelola lowongan" : activeTab === "status" ? "Status lamaran" : "Arsip pelamar";
 
   return (
-    <div className="min-h-screen bg-[#f8f6f1] text-[#20251f]">
+    <div className="min-h-screen bg-[#f3f6fb] text-[#14263a]">
       <a href="#dashboard-content" className="sr-only z-50 rounded-lg bg-white p-3 focus:not-sr-only focus:fixed focus:left-4 focus:top-4">Langsung ke konten</a>
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-[244px] flex-col border-r border-white/5 bg-[#20251f] text-white lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-[260px] flex-col border-r border-white/5 bg-[#14263a] text-white lg:flex">
         <div className="border-b border-white/10 px-7 py-7">
           <Link href="/" aria-label={`Portal ${companyName}`} className="inline-flex rounded-lg"><BrandLogo companyName={companyName} /></Link>
           <p className="mt-5 text-sm font-semibold leading-snug">{companyName}</p>
-          <p className="mt-1 text-[11px] uppercase tracking-[0.18em] text-white/45">Ruang HR</p>
+          <p className="mt-1 text-[11px] uppercase tracking-[0.18em] text-white/45">HRD Workspace</p>
         </div>
         <div className="px-4 py-7">
           <p className="px-3 text-[10px] font-semibold uppercase tracking-[0.18em] text-white/35">Workspace</p>
           <nav aria-label="Navigasi dashboard" className="mt-3 space-y-1.5">
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
-              <button key={id} type="button" aria-current={activeTab === id ? "page" : undefined} onClick={() => setActiveTab(id)} className={`flex w-full items-center gap-3 rounded-xl px-3.5 py-3 text-sm transition ${activeTab === id ? "bg-white/10 font-semibold text-white" : "text-white/55 hover:bg-white/5 hover:text-white"}`}>
-                <Icon className={`h-[18px] w-[18px] ${activeTab === id ? "text-[#f3c64d]" : ""}`} />{label}
+              <button key={id} type="button" aria-current={activeTab === id ? "page" : undefined} onClick={() => setActiveTab(id)} className={`flex w-full items-center gap-3 rounded-xl px-3.5 py-3 text-sm transition ${activeTab === id ? "bg-white/[0.14] font-semibold text-white ring-1 ring-inset ring-white/10" : "text-white/55 hover:bg-white/5 hover:text-white"}`}>
+                <Icon className={`h-[18px] w-[18px] ${activeTab === id ? "text-[#a7f3d0]" : ""}`} />{label}
                 {id === "jobs" && <span className="ml-auto rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] text-white/65">{jobs.length}</span>}
               </button>
             ))}
@@ -255,66 +309,102 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
           <Link href="/" target="_blank" rel="noopener noreferrer" className="mt-8 flex items-center gap-3 rounded-xl px-3.5 py-3 text-sm text-white/55 hover:bg-white/5 hover:text-white"><ExternalLink className="h-[18px] w-[18px]" />Portal karier<ArrowUpRight className="ml-auto h-3.5 w-3.5" /></Link>
         </div>
         <div className="mt-auto p-5">
-          <div className="mb-5 rounded-xl border border-white/10 bg-white/[0.03] p-4"><ShieldCheck className="h-5 w-5 text-[#f3c64d]" /><p className="mt-3 text-xs font-medium text-white/80">Ruang kerja tim HRD</p><p className="mt-1 text-[11px] leading-5 text-white/45">Kelola kesempatan baru untuk tumbuh bersama.</p></div>
-          <div className="flex items-center gap-3 border-t border-white/10 pt-5"><div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#f3c64d] text-xs font-bold text-[#20251f]">{initials}</div><div className="min-w-0 flex-1"><p className="truncate text-xs font-semibold">{adminName}</p><p className="mt-1 text-[10px] text-white/45">{admin.role === "super_admin" ? "Super Admin" : "Admin HRD"}</p></div><button type="button" onClick={handleLogout} disabled={isPending} aria-label="Keluar dari akun" title="Keluar dari akun" className="rounded-lg p-2 text-white/45 hover:bg-white/10 hover:text-white disabled:opacity-40"><LogOut className="h-4 w-4" /></button></div>
+          <div className="mb-5 rounded-xl border border-white/10 bg-white/[0.03] p-4"><ShieldCheck className="h-5 w-5 text-[#a7f3d0]" /><p className="mt-3 text-xs font-medium text-white/80">Ruang kerja tim HRD</p><p className="mt-1 text-[11px] leading-5 text-white/45">Kelola kesempatan baru untuk tumbuh bersama.</p></div>
+          <div className="flex items-center gap-3 border-t border-white/10 pt-5"><div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#a7f3d0] text-xs font-bold text-[#14263a]">{initials}</div><div className="min-w-0 flex-1"><p className="truncate text-xs font-semibold">{adminName}</p><p className="mt-1 text-[10px] text-white/45">{admin.role === "super_admin" ? "Super Admin" : "Admin HRD"}</p></div><button type="button" onClick={handleLogout} disabled={isPending} aria-label="Keluar dari akun" title="Keluar dari akun" className="rounded-lg p-2 text-white/45 hover:bg-white/10 hover:text-white disabled:opacity-40"><LogOut className="h-4 w-4" /></button></div>
         </div>
       </aside>
 
-      <div className="lg:pl-[244px]">
-        <header className="sticky top-0 z-20 border-b border-neutral-200/80 bg-[#f8f6f1]/95 backdrop-blur">
+      <div className="lg:pl-[260px]">
+        <header className="sticky top-0 z-20 border-b border-neutral-200/80 bg-[#f3f6fb]/95 backdrop-blur">
           <div className="flex h-20 items-center justify-between gap-4 px-5 sm:px-8 lg:px-10">
             <div className="flex min-w-0 items-center gap-3"><span className="lg:hidden"><BrandLogo companyName={companyName} /></span><p className="truncate text-sm text-neutral-500"><span className="hidden sm:inline">Ruang HR <span className="mx-3 text-neutral-300">/</span></span><span className="font-medium text-neutral-800">{currentTitle}</span></p></div>
             <div className="flex items-center gap-3"><span aria-live="polite" className="hidden text-xs text-neutral-500 sm:block">{isPending ? <span className="flex items-center gap-2"><Loader2 className="h-3.5 w-3.5 animate-spin" />Memproses...</span> : <span className="flex items-center gap-2"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />{admin.role === "super_admin" ? "Super Admin" : "Admin HRD"}</span>}</span><Link href="/" target="_blank" rel="noopener noreferrer" className="btn-secondary !gap-2 !px-3 !py-2 !text-xs"><ExternalLink className="h-3.5 w-3.5" /><span className="hidden sm:inline">Lihat portal</span><span className="sr-only sm:hidden">Lihat portal</span></Link><button type="button" onClick={handleLogout} disabled={isPending} aria-label="Keluar dari akun" className="rounded-lg p-2 text-neutral-500 hover:bg-neutral-200 lg:hidden"><LogOut className="h-4 w-4" /></button></div>
           </div>
-          <nav aria-label="Navigasi dashboard seluler" className="flex gap-1 overflow-x-auto border-t border-neutral-200/60 px-4 lg:hidden">{NAV_ITEMS.map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={activeTab === id ? "page" : undefined} onClick={() => setActiveTab(id)} className={`flex flex-1 items-center justify-center gap-2 whitespace-nowrap border-b-2 px-2 py-3 text-xs font-semibold ${activeTab === id ? "border-brand-600 text-brand-600" : "border-transparent text-neutral-500"}`}><Icon className="h-3.5 w-3.5" />{label}</button>)}</nav>
+          <nav aria-label="Navigasi dashboard seluler" className="grid grid-cols-4 gap-1 border-t border-neutral-200 bg-white px-2 py-2 lg:hidden">{NAV_ITEMS.map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={activeTab === id ? "page" : undefined} onClick={() => setActiveTab(id)} className={`flex min-w-0 flex-col items-center justify-center gap-1.5 rounded-xl border px-1 py-2.5 text-center text-[10px] font-semibold leading-tight ${activeTab === id ? "border-brand-100 bg-brand-50 text-brand-700" : "border-transparent text-neutral-500 hover:bg-neutral-50"}`}><Icon className="h-3.5 w-3.5" />{label}</button>)}</nav>
         </header>
 
         <main id="dashboard-content" className="mx-auto max-w-[1440px] px-5 py-7 sm:px-8 sm:py-9 lg:px-10">
           <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
             <div><p className="eyebrow text-neutral-500">{activeTab === "overview" ? "Satu ruang, banyak kesempatan" : "Rekrutmen yang lebih terarah"}</p><h1 className="mt-2 text-[28px] font-semibold leading-tight tracking-[-0.04em] sm:text-[34px]">{activeTab === "overview" ? `Halo, ${adminName.split(" ")[0]}.` : currentTitle}</h1><p className="mt-2 max-w-xl text-sm leading-6 text-neutral-500">{activeTab === "overview" ? "Mari siapkan kesempatan berikutnya untuk tim Anda." : activeTab === "jobs" ? "Atur posisi, perbarui informasi, dan kelola lowongan yang ditayangkan." : "Tinjau dan kelola data kandidat yang tercatat di sistem."}</p></div>
-            {activeTab === "applicants" ? <button type="button" onClick={exportApplicants} disabled={!filteredApplicants.length} className="btn-secondary shrink-0"><ArrowDownToLine className="h-4 w-4" />Ekspor CSV</button> : activeTab === "status" ? null : <button type="button" onClick={openCreateModal} disabled={isPending} className="btn-primary shrink-0"><Plus className="h-4 w-4" />Tambah lowongan</button>}
+            {(activeTab === "applicants" || activeTab === "status") ? <div className="flex flex-wrap gap-2"><button type="button" onClick={() => setManualOpen(value => !value)} className="btn-primary"><Plus className="h-4 w-4" />{manualOpen ? "Tutup form" : "Tambah pelamar"}</button><button type="button" onClick={exportApplicants} disabled={!filteredApplicants.length} className="btn-secondary"><ArrowDownToLine className="h-4 w-4" />Ekspor CSV</button></div> : <button type="button" onClick={openCreateModal} disabled={isPending} className="btn-primary shrink-0"><Plus className="h-4 w-4" />Tambah lowongan</button>}
           </div>
 
+          <div className="mt-5 flex flex-wrap items-center gap-2 text-xs">
+            <span className={"inline-flex items-center gap-2 rounded-full border px-3 py-1.5 font-semibold " + (live ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-slate-200 bg-white text-slate-600")}>
+              <span className={"h-2 w-2 rounded-full " + (live ? "bg-emerald-500" : "bg-slate-400")} />
+              {live ? "Database live" : "Sinkron berkala"}
+            </span>
+            <span className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-slate-600">
+              {whatsappConfigured ? "Endpoint WhatsApp dikonfigurasi" : "WhatsApp API belum terhubung"}
+            </span>
+          </div>
           {loadError && <div role="alert" className="mt-6 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><div className="flex-1">{loadError}</div><button type="button" disabled={isPending} onClick={() => startTransition(() => router.refresh())} className="shrink-0 font-semibold underline underline-offset-4">Muat ulang</button></div>}
           {actionError && <div role="alert" className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"><AlertCircle className="h-4 w-4 shrink-0" /><span>{actionError}</span></div>}
 
           {activeTab === "overview" && <>
             <div className="mt-8 grid grid-cols-2 gap-3 xl:grid-cols-4 xl:gap-4">
               {[
-                { label: "Total lowongan", value: stats.total, hint: "Semua posisi", icon: BriefcaseBusiness, tone: "bg-neutral-100 text-neutral-600" },
-                { label: "Sedang tayang", value: stats.active, hint: "Masih menerima lamaran", icon: CheckCircle2, tone: "bg-emerald-50 text-emerald-700" },
-                { label: "Arsip pelamar", value: stats.applicants, hint: "Data yang telah tercatat", icon: Users, tone: "bg-brand-50 text-brand-600" },
-                { label: "Belum ditinjau", value: stats.newApplicants, hint: "Pada arsip pelamar", icon: Clock3, tone: "bg-amber-50 text-amber-700" },
-              ].map(({ label, value, hint, icon: Icon, tone }) => <div key={label} className="rounded-2xl border border-neutral-200/80 bg-white p-4 sm:p-5"><div className="flex items-center justify-between gap-2"><p className="text-xs font-medium text-neutral-500">{label}</p><span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${tone}`}><Icon className="h-4 w-4" /></span></div><p className="mt-4 text-4xl font-semibold tracking-[-0.05em]">{value.toLocaleString("id-ID")}</p><p className="mt-2 text-[11px] leading-5 text-neutral-400">{hint}</p></div>)}
+                { label: "Total pelamar", value: stats.applicants, hint: "Semua data kandidat", icon: Users, tone: "bg-blue-50 text-blue-700" },
+                { label: "Pelamar baru", value: stats.newApplicants, hint: "Menunggu peninjauan", icon: Clock3, tone: "bg-amber-50 text-amber-700" },
+                { label: "Lowongan aktif", value: stats.active, hint: "Masih menerima lamaran", icon: BriefcaseBusiness, tone: "bg-emerald-50 text-emerald-700" },
+                { label: "Interview", value: stats.interview, hint: "Tahap wawancara", icon: CalendarDays, tone: "bg-violet-50 text-violet-700" },
+              ].map(({ label, value, hint, icon: Icon, tone }) => <div key={label} className="rounded-2xl border border-slate-200/80 bg-white shadow-sm p-4 sm:p-5"><div className="flex items-center justify-between gap-2"><p className="text-xs font-medium text-neutral-500">{label}</p><span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${tone}`}><Icon className="h-4 w-4" /></span></div><p className="mt-4 text-4xl font-semibold tracking-[-0.05em]">{value.toLocaleString("id-ID")}</p><p className="mt-2 text-[11px] leading-5 text-neutral-400">{hint}</p></div>)}
             </div>
+            <section className="mt-6 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-5">
+                <div>
+                  <h2 className="font-semibold">Aktivitas pelamar</h2>
+                  <p className="mt-1 text-xs text-slate-500">Kandidat terbaru dan progres seleksi.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onClick={() => { setActiveTab("applicants"); setManualOpen(true); }} className="btn-primary !py-2 !text-xs">
+                    <Plus className="h-4 w-4" />Tambah pelamar
+                  </button>
+                  <button type="button" onClick={() => setActiveTab("applicants")} className="btn-secondary !py-2 !text-xs">
+                    Lihat arsip<ArrowRight className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+              {applicants.length ? <div className="divide-y divide-slate-100">
+                {applicants.slice(0,5).map(item =>
+                  <div key={(item.source || "existing") + item.id} className="flex items-center gap-3 px-5 py-4">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-sm font-semibold text-slate-700">{item.full_name.slice(0,1).toUpperCase() || "P"}</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="break-words text-sm font-semibold">{item.full_name}</p>
+                      <p className="mt-1 break-words text-xs text-slate-500">{item.job_title} / {sourceLabel(item)}</p>
+                    </div>
+                    <span className={"rounded-full px-2.5 py-1 text-[10px] font-medium ring-1 ring-inset " + statusTone(item.status)}>{APPLICATION_STATUS_LABELS[item.status]}</span>
+                  </div>
+                )}
+              </div> : <p className="px-5 py-8 text-center text-sm text-slate-500">Belum ada kandidat tercatat.</p>}
+            </section>
             <div className="mt-6 grid gap-6 xl:grid-cols-[1.5fr_1fr]">
-              <section className="overflow-hidden rounded-2xl border border-neutral-200/80 bg-white">
+              <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
                 <div className="flex items-center justify-between gap-3 border-b border-neutral-100 px-5 py-5 sm:px-6"><div><h2 className="font-semibold">Lowongan terbaru</h2><p className="mt-1 text-xs text-neutral-400">Pantau posisi yang sedang Anda kelola.</p></div><button type="button" onClick={() => setActiveTab("jobs")} className="flex items-center gap-1.5 rounded-md text-xs font-semibold text-brand-600">Lihat semua<ArrowRight className="h-3.5 w-3.5" /></button></div>
-                {jobs.length ? <div className="divide-y divide-neutral-100">{jobs.slice(0, 5).map((job) => <button key={job.id} type="button" disabled={isPending} onClick={() => openEditModal(job)} className="flex w-full items-center gap-3 px-5 py-4 text-left transition hover:bg-neutral-50 sm:px-6"><span className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-neutral-200/80 bg-[#f8f6f1] sm:flex"><BriefcaseBusiness className="h-4 w-4 text-neutral-500" /></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{job.title}</span><span className="mt-1 block truncate text-xs text-neutral-400">{job.department} · {job.location}</span></span>{jobBadge(job)}<ArrowUpRight className="hidden h-4 w-4 text-neutral-300 sm:block" /></button>)}</div> : <div className="px-6 py-12 text-center"><BriefcaseBusiness className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 text-sm font-semibold">Siapkan lowongan pertama Anda</h3><p className="mt-2 text-xs leading-6 text-neutral-500">Tambahkan posisi untuk ditampilkan di portal karier.</p><button type="button" onClick={openCreateModal} className="mt-5 text-sm font-semibold text-brand-600">Tambah lowongan <span aria-hidden="true">→</span></button></div>}
+                {jobs.length ? <div className="divide-y divide-neutral-100">{jobs.slice(0, 5).map((job) => <button key={job.id} type="button" disabled={isPending} onClick={() => openEditModal(job)} className="flex w-full items-center gap-3 px-5 py-4 text-left transition hover:bg-neutral-50 sm:px-6"><span className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-neutral-200/80 bg-[#f3f6fb] sm:flex"><BriefcaseBusiness className="h-4 w-4 text-neutral-500" /></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{job.title}</span><span className="mt-1 block truncate text-xs text-neutral-400">{job.department} · {job.location}</span></span>{jobBadge(job)}<ArrowUpRight className="hidden h-4 w-4 text-neutral-300 sm:block" /></button>)}</div> : <div className="px-6 py-12 text-center"><BriefcaseBusiness className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 text-sm font-semibold">Siapkan lowongan pertama Anda</h3><p className="mt-2 text-xs leading-6 text-neutral-500">Tambahkan posisi untuk ditampilkan di portal karier.</p><button type="button" onClick={openCreateModal} className="mt-5 text-sm font-semibold text-brand-600">Tambah lowongan <span aria-hidden="true">→</span></button></div>}
               </section>
-              <section className="relative flex flex-col overflow-hidden rounded-2xl bg-[#20251f] p-6 text-white sm:p-7">
-                <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.17em] text-[#f3c64d]"><MessageCircle className="h-4 w-4" />Lamaran melalui WhatsApp</div><h2 className="mt-5 max-w-xs text-2xl font-medium leading-tight tracking-[-0.03em]">Percakapan pertama,<br />kesempatan berikutnya.</h2><p className="mt-4 text-sm leading-7 text-white/60">Pelamar memilih satu posisi, mengisi data kontak dan jurusan, lalu melanjutkan lamaran serta CV melalui WhatsApp HRD.</p><div className="my-6 h-px bg-white/10" /><p className="text-xs leading-6 text-white/50">Data kandidat tercatat saat tombol WhatsApp ditekan. Pengiriman pesan dan CV tetap dilakukan di WhatsApp.</p><div className="relative z-10 mt-auto pt-6">{hasHrWhatsapp ? <a href={buildWhatsAppUrl(normalizedPhone, `Halo Tim HRD ${companyName}.`)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-4 py-2.5 text-xs font-medium transition hover:bg-white/10"><MessageCircle className="h-4 w-4" />Buka WhatsApp HRD<ArrowUpRight className="h-3.5 w-3.5" /></a> : <span className="inline-flex items-center gap-2 rounded-lg bg-white/5 px-3 py-2 text-xs text-amber-200"><CircleHelp className="h-4 w-4" />Nomor HRD belum tersedia</span>}</div><div aria-hidden="true" className="pointer-events-none absolute -bottom-28 -right-24 h-64 w-64 rounded-full border border-white/5" />
+              <section className="relative flex flex-col overflow-hidden rounded-2xl bg-[#14263a] p-6 text-white sm:p-7">
+                <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.17em] text-[#a7f3d0]"><MessageCircle className="h-4 w-4" />Lamaran melalui WhatsApp</div><h2 className="mt-5 max-w-xs text-2xl font-medium leading-tight tracking-[-0.03em]">Percakapan pertama,<br />kesempatan berikutnya.</h2><p className="mt-4 text-sm leading-7 text-white/60">Pelamar memilih satu posisi, mengisi nama dan jurusan, lalu melanjutkan lamaran serta CV melalui WhatsApp HRD.</p><div className="my-6 h-px bg-white/10" /><p className="text-xs leading-6 text-white/50">Pesan lamaran diterima melalui webhook WhatsApp resmi. CV dan dokumen tetap diperiksa di WhatsApp.</p><div className="relative z-10 mt-auto pt-6">{hasHrWhatsapp ? <a href={buildWhatsAppUrl(normalizedPhone, `Halo Tim HRD ${companyName}.`)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-4 py-2.5 text-xs font-medium transition hover:bg-white/10"><MessageCircle className="h-4 w-4" />Buka WhatsApp HRD<ArrowUpRight className="h-3.5 w-3.5" /></a> : <span className="inline-flex items-center gap-2 rounded-lg bg-white/5 px-3 py-2 text-xs text-amber-200"><CircleHelp className="h-4 w-4" />Nomor HRD belum tersedia</span>}</div><div aria-hidden="true" className="pointer-events-none absolute -bottom-28 -right-24 h-64 w-64 rounded-full border border-white/5" />
               </section>
             </div>
-            <section className="mt-6 rounded-2xl border border-neutral-200/80 bg-white p-5 sm:p-6"><div className="flex flex-wrap items-center justify-between gap-4"><div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-50 text-brand-600"><Users className="h-5 w-5" /></span><div><h2 className="text-sm font-semibold">Lanjutkan meninjau arsip pelamar</h2><p className="mt-1 text-xs leading-5 text-neutral-500">{stats.newApplicants ? `${stats.newApplicants} data pelamar berstatus baru menunggu peninjauan.` : "Lihat data yang tercatat dan perbarui progres seleksinya."}</p></div></div><button type="button" onClick={() => setActiveTab("applicants")} className="btn-secondary !py-2.5 !text-xs">Buka arsip<ArrowRight className="h-3.5 w-3.5" /></button></div></section>
+            <section className="mt-6 rounded-2xl border border-slate-200/80 bg-white shadow-sm p-5 sm:p-6"><div className="flex flex-wrap items-center justify-between gap-4"><div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-50 text-brand-600"><Users className="h-5 w-5" /></span><div><h2 className="text-sm font-semibold">Lanjutkan meninjau arsip pelamar</h2><p className="mt-1 text-xs leading-5 text-neutral-500">{stats.newApplicants ? `${stats.newApplicants} data pelamar berstatus baru menunggu peninjauan.` : "Lihat data yang tercatat dan perbarui progres seleksinya."}</p></div></div><button type="button" onClick={() => setActiveTab("applicants")} className="btn-secondary !py-2.5 !text-xs">Buka arsip<ArrowRight className="h-3.5 w-3.5" /></button></div></section>
           </>}
 
           {activeTab === "jobs" && <section className="mt-7">
             <div className="mb-5 flex flex-col gap-3 sm:flex-row"><div className="relative flex-1"><Search aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" /><input aria-label="Cari lowongan" type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Cari posisi, divisi, atau lokasi..." className="app-input !pl-10" /></div><div className="relative sm:w-48"><SlidersHorizontal aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" /><select aria-label="Filter status lowongan" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as JobFilter)} className="app-select !pl-10"><option value="all">Semua status</option><option value="active">Sedang tayang</option><option value="inactive">Nonaktif</option><option value="expired">Batas waktu berakhir</option></select></div></div>
-            <div className="overflow-hidden rounded-2xl border border-neutral-200/80 bg-white">
+            <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
               <div className="flex items-center justify-between border-b border-neutral-100 px-5 py-4"><h2 className="text-sm font-semibold">Daftar lowongan <span className="ml-1 rounded-md bg-neutral-100 px-2 py-0.5 text-xs text-neutral-500">{filteredJobs.length}</span></h2><span className="text-xs text-neutral-400">{jobs.length} posisi total</span></div>
-              {filteredJobs.length ? <div className="divide-y divide-neutral-100">{filteredJobs.map((job) => <article key={job.id} className="p-5 transition hover:bg-[#f8f6f1]/40 sm:p-6"><div className="flex items-start justify-between gap-4"><div className="flex min-w-0 items-start gap-3.5"><span className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-neutral-200 bg-[#f8f6f1] sm:flex"><BriefcaseBusiness className="h-[18px] w-[18px] text-neutral-500" /></span><div className="min-w-0"><p className="text-[10px] font-semibold uppercase tracking-[0.13em] text-brand-600">{job.department}</p><h3 className="mt-1.5 break-words text-base font-semibold tracking-tight">{job.title}</h3><div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-neutral-500"><span className="inline-flex items-center gap-1.5"><MapPin className="h-3.5 w-3.5 text-neutral-400" />{job.location}</span><span className="inline-flex items-center gap-1.5"><BriefcaseBusiness className="h-3.5 w-3.5 text-neutral-400" />{EMPLOYMENT_TYPE_LABELS[job.employment_type]}</span>{job.deadline && <span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 text-neutral-400" />{formatDateID(job.deadline)}</span>}</div></div></div><div className="shrink-0">{jobBadge(job)}</div></div><p className="mt-4 line-clamp-2 max-w-3xl text-sm leading-6 text-neutral-500 sm:ml-[58px]">{job.summary}</p><div className="mt-5 flex flex-wrap items-center gap-2 sm:ml-[58px]"><button type="button" disabled={isPending} onClick={() => openEditModal(job)} className="btn-secondary !px-3 !py-2 !text-xs"><Pencil className="h-3.5 w-3.5" />Edit lowongan</button><button type="button" disabled={isPending} onClick={() => performMutation(() => toggleJobStatusAction(job.id, !job.is_active))} className="btn-secondary !px-3 !py-2 !text-xs"><Power className="h-3.5 w-3.5" />{job.is_active ? "Nonaktifkan" : "Aktifkan"}</button>{hasHrWhatsapp && <a href={buildWhatsAppUrl(normalizedPhone, `Tes tautan rekrutmen untuk posisi ${job.title} di ${companyName}.`)} target="_blank" rel="noopener noreferrer" className="btn-secondary !px-3 !py-2 !text-xs"><MessageCircle className="h-3.5 w-3.5" />Tes WhatsApp</a>}<button type="button" disabled={isPending} onClick={() => { setActionError(null); setDeleteTarget({ kind: "job", item: job }); }} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50" aria-label={`Hapus lowongan ${job.title}`}><Trash2 className="h-3.5 w-3.5" />Hapus</button></div></article>)}</div> : <div className="px-6 py-16 text-center"><Search className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 font-semibold">{jobs.length ? "Lowongan tidak ditemukan" : "Belum ada lowongan"}</h3><p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-neutral-500">{jobs.length ? "Coba kata kunci lain atau ubah filter status." : "Mulai dengan menambahkan posisi yang sedang dibutuhkan tim Anda."}</p>{jobs.length ? <button type="button" onClick={() => { setSearchQuery(""); setStatusFilter("all"); }} className="mt-5 text-sm font-semibold text-brand-600">Reset pencarian</button> : <button type="button" onClick={openCreateModal} className="btn-primary mt-5"><Plus className="h-4 w-4" />Tambah lowongan</button>}</div>}
+              {filteredJobs.length ? <div className="divide-y divide-neutral-100">{filteredJobs.map((job) => <article key={job.id} className="p-5 transition hover:bg-[#f3f6fb]/40 sm:p-6"><div className="flex items-start justify-between gap-4"><div className="flex min-w-0 items-start gap-3.5"><span className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-neutral-200 bg-[#f3f6fb] sm:flex"><BriefcaseBusiness className="h-[18px] w-[18px] text-neutral-500" /></span><div className="min-w-0"><p className="text-[10px] font-semibold uppercase tracking-[0.13em] text-brand-600">{job.department}</p><h3 className="mt-1.5 break-words text-base font-semibold tracking-tight">{job.title}</h3><div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-neutral-500"><span className="inline-flex items-center gap-1.5"><MapPin className="h-3.5 w-3.5 text-neutral-400" />{job.location}</span><span className="inline-flex items-center gap-1.5"><BriefcaseBusiness className="h-3.5 w-3.5 text-neutral-400" />{EMPLOYMENT_TYPE_LABELS[job.employment_type]}</span>{job.deadline && <span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 text-neutral-400" />{formatDateID(job.deadline)}</span>}</div></div></div><div className="shrink-0">{jobBadge(job)}</div></div><p className="mt-4 line-clamp-2 max-w-3xl text-sm leading-6 text-neutral-500 sm:ml-[58px]">{job.summary}</p><div className="mt-5 flex flex-wrap items-center gap-2 sm:ml-[58px]"><button type="button" disabled={isPending} onClick={() => openEditModal(job)} className="btn-secondary !px-3 !py-2 !text-xs"><Pencil className="h-3.5 w-3.5" />Edit lowongan</button><button type="button" disabled={isPending} onClick={() => performMutation(() => toggleJobStatusAction(job.id, !job.is_active))} className="btn-secondary !px-3 !py-2 !text-xs"><Power className="h-3.5 w-3.5" />{job.is_active ? "Nonaktifkan" : "Aktifkan"}</button>{hasHrWhatsapp && <a href={buildWhatsAppUrl(normalizedPhone, `Tes tautan rekrutmen untuk posisi ${job.title} di ${companyName}.`)} target="_blank" rel="noopener noreferrer" className="btn-secondary !px-3 !py-2 !text-xs"><MessageCircle className="h-3.5 w-3.5" />Tes WhatsApp</a>}<button type="button" disabled={isPending} onClick={() => { setActionError(null); setDeleteTarget({ kind: "job", item: job }); }} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50" aria-label={`Hapus lowongan ${job.title}`}><Trash2 className="h-3.5 w-3.5" />Hapus</button></div></article>)}</div> : <div className="px-6 py-16 text-center"><Search className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 font-semibold">{jobs.length ? "Lowongan tidak ditemukan" : "Belum ada lowongan"}</h3><p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-neutral-500">{jobs.length ? "Coba kata kunci lain atau ubah filter status." : "Mulai dengan menambahkan posisi yang sedang dibutuhkan tim Anda."}</p>{jobs.length ? <button type="button" onClick={() => { setSearchQuery(""); setStatusFilter("all"); }} className="mt-5 text-sm font-semibold text-brand-600">Reset pencarian</button> : <button type="button" onClick={openCreateModal} className="btn-primary mt-5"><Plus className="h-4 w-4" />Tambah lowongan</button>}</div>}
             </div>
           </section>}
 
-          {activeTab === "status" && <section className="mt-7 rounded-2xl border border-neutral-200 bg-white p-5 sm:p-6">
+          {(activeTab === "status" || activeTab === "applicants") && manualOpen && <section className="mt-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
             <h2 className="font-semibold">Tambah pelamar secara manual</h2>
-            <p className="mt-2 text-xs leading-5 text-neutral-500">Cari nama pada daftar di bawah terlebih dahulu. Jika belum tercatat, isi nama dan statusnya di sini. Email, WhatsApp, dan posisi boleh dikosongkan jika belum diketahui.</p>
+            <p className="mt-2 text-xs leading-5 text-neutral-500">Cari nama pada daftar di bawah terlebih dahulu. Jika belum tercatat, isi nama dan statusnya di sini. WhatsApp dan posisi boleh dikosongkan jika belum diketahui.</p>
             <form onSubmit={saveManual} className="mt-5">
               <fieldset disabled={isPending} className="grid gap-4 sm:grid-cols-2">
                 <label className="text-xs font-semibold">Nama pelamar *<input className="app-input mt-2" required minLength={2} maxLength={100} value={manual.full_name} onChange={(e) => setManual((old) => ({ ...old, full_name: e.target.value }))} placeholder="Nama lengkap" /></label>
                 <label className="text-xs font-semibold">Posisi<input className="app-input mt-2" list="manual-positions" maxLength={140} value={manual.job_title} onChange={(e) => setManual((old) => ({ ...old, job_title: e.target.value }))} placeholder="Pilih atau ketik satu posisi" /><datalist id="manual-positions">{jobs.map((job) => <option key={job.id} value={job.title} />)}</datalist></label>
-                <label className="text-xs font-semibold">Email<input className="app-input mt-2" type="email" maxLength={254} value={manual.email} onChange={(e) => setManual((old) => ({ ...old, email: e.target.value }))} placeholder="nama@email.com" /></label>
                 <label className="text-xs font-semibold">Nomor WhatsApp<input className="app-input mt-2" type="tel" maxLength={40} value={manual.whatsapp_number} onChange={(e) => setManual((old) => ({ ...old, whatsapp_number: e.target.value }))} placeholder="08xxxxxxxxxx" /></label>
                 <label className="text-xs font-semibold">Status lamaran *<select className="app-select mt-2" value={manual.status} onChange={(e) => setManual((old) => ({ ...old, status: e.target.value as ManualApplicantInput["status"] }))}>{getApplicantStatusOptions({ status: "pending", status_model: "standard" }).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
               </fieldset>
@@ -323,16 +413,16 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
           </section>}
 
           {(activeTab === "applicants" || activeTab === "status") && <section className="mt-7">
-            <div className="mb-6 flex items-start gap-3 rounded-xl border border-amber-200/70 bg-[#fff8e5] px-4 py-3.5"><MessageCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" /><p className="text-xs leading-6 text-amber-900">Data kandidat disimpan saat klik Lanjut ke WhatsApp. Sumber Klik WhatsApp bukan bukti pesan sudah dikirim. Daftar diperbarui otomatis setiap 15 detik saat halaman aktif.</p></div>
+            <div className="mb-6 flex items-start gap-3 rounded-xl border border-amber-200/70 bg-[#fff8e5] px-4 py-3.5"><MessageCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" /><p className="text-xs leading-6 text-amber-900">Arsip otomatis berisi pesan lamaran yang diterima melalui webhook WhatsApp. Data klik lama tetap dipertahankan. Tambahkan kandidat secara manual jika pesan tidak mengikuti format lamaran.</p></div>
             <div className="mb-5 flex flex-col gap-3 sm:flex-row"><div className="relative flex-1"><Search aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" /><input aria-label="Cari arsip pelamar" type="search" value={applicantSearch} onChange={(event) => setApplicantSearch(event.target.value)} placeholder="Cari nama, posisi, email, atau WhatsApp..." className="app-input !pl-10" /></div><select aria-label="Filter status pelamar" value={applicantFilter} onChange={(event) => setApplicantFilter(event.target.value)} className="app-select sm:!w-48"><option value="all">Semua status</option><option value="new">Baru</option><option value="process">Diproses</option><option value="interview">Interview</option><option value="offered">Penawaran</option><option value="accepted">Diterima</option><option value="rejected">Ditolak</option></select></div>
-            <div className="overflow-hidden rounded-2xl border border-neutral-200/80 bg-white"><div className="flex items-center justify-between border-b border-neutral-100 px-5 py-4"><h2 className="text-sm font-semibold">Data pelamar <span className="ml-1 rounded-md bg-neutral-100 px-2 py-0.5 text-xs text-neutral-500">{filteredApplicants.length}</span></h2><span className="text-xs text-neutral-400">Ekspor mengikuti filter</span><button type="button" disabled={isPending} onClick={() => startTransition(() => router.refresh())} className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600"><RefreshCw className="h-3.5 w-3.5" />Muat ulang</button></div>
+            <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm"><div className="flex items-center justify-between border-b border-neutral-100 px-5 py-4"><h2 className="text-sm font-semibold">Data pelamar <span className="ml-1 rounded-md bg-neutral-100 px-2 py-0.5 text-xs text-neutral-500">{filteredApplicants.length}</span></h2><span className="text-xs text-neutral-400">Ekspor mengikuti filter</span><button type="button" disabled={isPending} onClick={() => startTransition(() => router.refresh())} className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600"><RefreshCw className="h-3.5 w-3.5" />Muat ulang</button></div>
               {filteredApplicants.length ? <div className="divide-y divide-neutral-100">{filteredApplicants.map((item) => {
                 const phone = normalizeWhatsAppNumber(item.whatsapp_number || "");
                 const canChat = /^\d{8,15}$/.test(phone);
                 const chatUrl = canChat ? buildWhatsAppUrl(phone, `Halo ${item.full_name}, kami dari Tim HRD ${companyName} terkait lamaran Anda untuk posisi ${item.job_title}.`) : "";
                 const statusOptions = getApplicantStatusOptions(item);
-                return <article key={`${item.source ?? "existing"}-${item.id}`} className="p-5 sm:p-6"><div className="flex items-start gap-3.5"><div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f5eee2] text-sm font-semibold text-[#82704e]">{item.full_name?.slice(0, 1).toUpperCase() || "P"}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="break-words text-sm font-semibold">{item.full_name}</h3><span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-medium ring-1 ring-inset ${statusTone(item.status)}`}>{APPLICATION_STATUS_LABELS[item.status] || item.status}</span></div><p className="mt-1 break-words text-xs font-medium text-brand-600">{item.job_title || "Posisi tidak tersedia"} · {SOURCE_LABELS[item.source ?? "existing"]}</p><div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-neutral-500">{item.email && <a href={`mailto:${item.email}`} className="inline-flex max-w-full items-center gap-1.5 rounded-sm hover:text-brand-600"><Mail className="h-3.5 w-3.5 shrink-0 text-neutral-400" /><span className="break-all">{item.email}</span></a>}{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-sm hover:text-emerald-700"><MessageCircle className="h-3.5 w-3.5 text-neutral-400" />+{phone}</a>}<span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 text-neutral-400" />{formatDateID(item.created_at)}</span></div></div></div><div className="mt-5 flex flex-wrap items-center gap-2 sm:ml-[54px]"><label className="sr-only" htmlFor={`status-${item.id}`}>Status lamaran {item.full_name}</label><select id={`status-${item.id}`} value={item.status} onChange={(event) => performMutation(() => updateApplicationStatusAction(item.id, event.target.value, item.source))} disabled={isPending} className="app-select !w-auto !py-2 !text-xs">{!statusOptions.some((option) => option.value === item.status) && <option value={item.status} disabled>{APPLICATION_STATUS_LABELS[item.status] || item.status}</option>}{statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"><MessageCircle className="h-3.5 w-3.5" />Hubungi pelamar<ArrowUpRight className="h-3.5 w-3.5" /></a>}<button type="button" disabled={isPending} onClick={() => { setActionError(null); setDeleteTarget({ kind: "applicant", item }); }} aria-label={`Hapus data ${item.full_name}`} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />Hapus</button></div></article>;
-              })}</div> : <div className="px-6 py-16 text-center"><Users className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 font-semibold">{applicants.length ? "Pelamar tidak ditemukan" : "Arsip pelamar masih kosong"}</h3><p className="mx-auto mt-2 max-w-md text-sm leading-6 text-neutral-500">{applicants.length ? "Coba nama atau status yang lain." : "Kandidat akan muncul setelah mengisi form dan melanjutkan ke WhatsApp, atau setelah ditambahkan oleh HRD."}</p>{applicants.length > 0 && <button type="button" onClick={() => { setApplicantSearch(""); setApplicantFilter("all"); }} className="mt-5 text-sm font-semibold text-brand-600">Reset pencarian</button>}</div>}
+                return <article key={`${item.source ?? "existing"}-${item.id}`} className="p-5 sm:p-6"><div className="flex items-start gap-3.5"><div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f5eee2] text-sm font-semibold text-[#82704e]">{item.full_name?.slice(0, 1).toUpperCase() || "P"}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="break-words text-sm font-semibold">{item.full_name}</h3><span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-medium ring-1 ring-inset ${statusTone(item.status)}`}>{APPLICATION_STATUS_LABELS[item.status] || item.status}</span></div><p className="mt-1 break-words text-xs font-medium text-brand-600">{item.job_title || "Posisi tidak tersedia"} · {sourceLabel(item)}</p><div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-neutral-500">{item.major && <span>Jurusan: {item.major}</span>}{!canChat && <span>Nomor WhatsApp belum tersedia</span>}{item.email && <a href={`mailto:${item.email}`} className="inline-flex max-w-full items-center gap-1.5 rounded-sm hover:text-brand-600"><Mail className="h-3.5 w-3.5 shrink-0 text-neutral-400" /><span className="break-all">{item.email}</span></a>}{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-sm hover:text-emerald-700"><MessageCircle className="h-3.5 w-3.5 text-neutral-400" />+{phone}</a>}<span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 text-neutral-400" />{formatDateID(item.created_at)}</span></div></div></div><div className="mt-5 flex flex-wrap items-center gap-2 sm:ml-[54px]"><label className="sr-only" htmlFor={`status-${item.id}`}>Status lamaran {item.full_name}</label><select id={`status-${item.id}`} value={item.status} onChange={(event) => performMutation(() => updateApplicationStatusAction(item.id, event.target.value, item.source))} disabled={isPending} className="app-select !w-auto !py-2 !text-xs">{!statusOptions.some((option) => option.value === item.status) && <option value={item.status} disabled>{APPLICATION_STATUS_LABELS[item.status] || item.status}</option>}{statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"><MessageCircle className="h-3.5 w-3.5" />Hubungi pelamar<ArrowUpRight className="h-3.5 w-3.5" /></a>}<button type="button" disabled={isPending} onClick={() => { setActionError(null); setDeleteTarget({ kind: "applicant", item }); }} aria-label={`Hapus data ${item.full_name}`} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />Hapus</button></div></article>;
+              })}</div> : <div className="px-6 py-16 text-center"><Users className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 font-semibold">{applicants.length ? "Pelamar tidak ditemukan" : "Arsip pelamar masih kosong"}</h3><p className="mx-auto mt-2 max-w-md text-sm leading-6 text-neutral-500">{applicants.length ? "Coba nama atau status yang lain." : "Kandidat muncul setelah pesan lamaran diterima webhook atau ditambahkan oleh HRD."}</p>{applicants.length > 0 && <button type="button" onClick={() => { setApplicantSearch(""); setApplicantFilter("all"); }} className="mt-5 text-sm font-semibold text-brand-600">Reset pencarian</button>}</div>}
             </div>
           </section>}
           <footer className="mt-10 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-5 text-[11px] text-neutral-400"><span>{companyName} · Ruang HR</span><span>Rekrutmen dimulai dari kesempatan.</span></footer>
@@ -353,7 +443,7 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
             </div>
             <div><label htmlFor="job-summary" className="mb-2 block text-xs font-semibold">Tentang pekerjaan <span className="text-brand-600">*</span></label><textarea id="job-summary" rows={4} {...register("summary")} placeholder="Jelaskan tanggung jawab utama dan gambaran pekerjaan." maxLength={3000} className="app-input resize-y" aria-invalid={Boolean(errors.summary)} aria-describedby={errors.summary ? "job-summary-error" : undefined} /><ErrorText name="summary" message={errors.summary?.message} /></div>
             <div><label htmlFor="job-requirements" className="mb-2 block text-xs font-semibold">Kualifikasi <span className="text-brand-600">*</span></label><textarea id="job-requirements" rows={4} {...register("requirements_text")} placeholder={"Tulis satu kualifikasi per baris.\nContoh: Pendidikan minimal SMA/SMK\nTeliti dan mampu bekerja dalam tim"} className="app-input resize-y" aria-invalid={Boolean(errors.requirements_text)} aria-describedby={errors.requirements_text ? "job-requirements_text-error" : "job-requirements-hint"} /><p id="job-requirements-hint" className="mt-1.5 text-[11px] text-neutral-400">Setiap baris akan ditampilkan sebagai satu poin kualifikasi.</p><ErrorText name="requirements_text" message={errors.requirements_text?.message} /></div>
-            <div className="grid items-start gap-4 rounded-xl border border-neutral-200 bg-[#f8f6f1] p-4 sm:grid-cols-2"><div><label htmlFor="job-deadline" className="mb-2 block text-xs font-semibold">Batas lamaran <span className="font-normal text-neutral-400">(opsional)</span></label><input id="job-deadline" type="date" {...register("deadline")} className="app-input" aria-invalid={Boolean(errors.deadline)} aria-describedby={errors.deadline ? "job-deadline-error" : undefined} /><ErrorText name="deadline" message={errors.deadline?.message} /></div><label className="flex cursor-pointer items-start gap-3 sm:pt-8"><input type="checkbox" {...register("is_active")} className="mt-0.5 h-4 w-4 shrink-0 rounded border-neutral-300 accent-brand-600" /><span><span className="block text-xs font-semibold">Tayangkan di portal</span><span className="mt-1 block text-[11px] leading-5 text-neutral-500">Lowongan aktif dapat dilihat pelamar hingga batas waktunya.</span></span></label></div>
+            <div className="grid items-start gap-4 rounded-xl border border-neutral-200 bg-[#f3f6fb] p-4 sm:grid-cols-2"><div><label htmlFor="job-deadline" className="mb-2 block text-xs font-semibold">Batas lamaran <span className="font-normal text-neutral-400">(opsional)</span></label><input id="job-deadline" type="date" {...register("deadline")} className="app-input" aria-invalid={Boolean(errors.deadline)} aria-describedby={errors.deadline ? "job-deadline-error" : undefined} /><ErrorText name="deadline" message={errors.deadline?.message} /></div><label className="flex cursor-pointer items-start gap-3 sm:pt-8"><input type="checkbox" {...register("is_active")} className="mt-0.5 h-4 w-4 shrink-0 rounded border-neutral-300 accent-brand-600" /><span><span className="block text-xs font-semibold">Tayangkan di portal</span><span className="mt-1 block text-[11px] leading-5 text-neutral-500">Lowongan aktif dapat dilihat pelamar hingga batas waktunya.</span></span></label></div>
             <div className="flex flex-col-reverse gap-3 border-t border-neutral-200 pt-5 sm:flex-row sm:justify-end"><button type="button" onClick={() => setIsModalOpen(false)} disabled={isPending} className="btn-secondary">Batal</button><button type="submit" disabled={isPending} className="btn-primary">{isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}{isPending ? "Menyimpan..." : editingJob ? "Simpan perubahan" : "Simpan lowongan"}</button></div>
           </fieldset>
         </form>

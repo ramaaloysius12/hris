@@ -20,8 +20,6 @@ const quickInput = {
   job_id: ID,
   full_name: "  Rama   Pratama  ",
   major: "Teknik Komputer & Jaringan",
-  email: " Rama@Example.com ",
-  whatsapp_number: "081234567891",
   job_title: "Admin Gudang",
 };
 const activeJob = {
@@ -137,7 +135,7 @@ function createHarness() {
   return { state, load };
 }
 
-test("WhatsApp application writes normalized contact and selected position before returning URL", async () => {
+test("WhatsApp form prepares only name, major and one selected position", async () => {
   const h = createHarness();
   const { submitQuickApplicationAction } = h.load("src/actions/applications.ts");
   h.state.responses = [jobResponse()];
@@ -152,17 +150,13 @@ test("WhatsApp application writes normalized contact and selected position befor
   assert.match(message, /Posisi yang dilamar: Admin Gudang/);
   assert.match(message, /Hormat saya,\nRama Pratama$/);
   assert.equal(h.state.clientCalls, 1);
-  assert.equal(h.state.queries.length, 2);
+  assert.equal(h.state.queries.length, 1);
   assert.equal(h.state.queries[0].table, "job_openings");
   assert.deepEqual(plain(h.state.queries[0].eq), ["id", ID]);
-  assert.deepEqual(plain(h.state.queries[1]), { rpc: "record_whatsapp_application", args: {
-    p_job_id: ID, p_job_title: "Admin Gudang", p_full_name: "Rama Pratama",
-    p_email: "rama@example.com", p_whatsapp_number: "6281234567891", p_major: "Teknik Komputer & Jaringan",
-  }});
-  assert.match(message, /Email: rama@example.com/);
-  assert.match(message, /WhatsApp: \+6281234567891/);
+  assert.doesNotMatch(message, /Email:|WhatsApp: /);
+  assert.ok(!h.state.queries.some(hasMutation));
   assert.equal(h.state.responses.length, 0);
-  assert.equal(h.state.invalidations.length, 2);
+  assert.equal(h.state.invalidations.length, 0);
 });
 
 test("Quick apply rejects malformed, missing and overlong input", async () => {
@@ -171,8 +165,7 @@ test("Quick apply rejects malformed, missing and overlong input", async () => {
   const invalid = [null, undefined, { ...quickInput, full_name: "" },
     { ...quickInput, major: 123 }, { ...quickInput, major: "x".repeat(101) },
     { ...quickInput, job_id: "invalid" }, { ...quickInput, job_id: null },
-    { ...quickInput, job_id: undefined }, { ...quickInput, job_title: "" },
-    { ...quickInput, email: "bad" }, { ...quickInput, whatsapp_number: "123" }, { ...quickInput, email: undefined }];
+    { ...quickInput, job_id: undefined }, { ...quickInput, job_title: "" }];
   for (const input of invalid) {
     const result = await submitQuickApplicationAction(input);
     assert.equal(result.success, false);
@@ -219,7 +212,7 @@ test("Legacy database titles produce exactly one selected position in WhatsApp",
       [`Posisi yang dilamar: ${selectedTitle}`]);
     assert.match(message, /Jurusan: Teknik Komputer & Jaringan/);
   }
-  assert.equal(h.state.queries.filter((query) => query.rpc === "record_whatsapp_application").length, cases.length);
+  assert.equal(h.state.queries.filter((query) => query.rpc === "record_whatsapp_application").length, 0);
   assert.equal(h.state.responses.length, 0);
 });
 
@@ -452,17 +445,6 @@ test("Legacy job action entry point delegates create and edit to the validated i
 });
 
 
-test("Failed archive write never returns a WhatsApp URL", async () => {
-  const h = createHarness();
-  const a = h.load("src/actions/applications.ts");
-  h.state.responses = [jobResponse()];
-  h.state.rpcError = { code: "42501", message: "internal database detail" };
-  const result = await a.submitQuickApplicationAction(quickInput);
-  assert.equal(result.success, false);
-  assert.equal(result.data, undefined);
-  assert.equal(h.state.invalidations.length, 0);
-  assert.ok(!result.message.includes("internal database detail"));
-});
 
 test("Manual candidate input requires admin and saves a selected status", async () => {
   const h = createHarness();
@@ -494,4 +476,57 @@ test("New archive records retain standard status and use the new table for updat
   h.state.responses = [{ data: { id: ID }, error: null }];
   assert.equal((await a.deleteApplicationAction(ID, "manual")).success, true);
   assert.equal(h.state.queries.at(-1).table, "whatsapp_applications");
+});
+
+
+test("Incoming WhatsApp message keeps actual sender and only structured applications", () => {
+  const { extractApplications } = createHarness().load(
+    "src/lib/whatsapp-incoming.ts"
+  );
+
+  const value = {
+    metadata: { phone_number_id: "test-hr" },
+    messages: [
+      {
+        id: "wamid.test1",
+        type: "text",
+        from: "6281234567890",
+        text: {
+          body: "Nama lengkap: Kandidat Tes\nJurusan: RPL\nPosisi yang dilamar: Staff Operasional"
+        }
+      },
+      {
+        id: "wamid.test2",
+        type: "text",
+        from: "6281234567891",
+        text: { body: "Halo HRD" }
+      },
+      {
+        id: "wamid.test3",
+        type: "text",
+        user_id: "ID.123",
+        text: {
+          body: "Nama lengkap: Kandidat Lain\nJurusan: RPL\nPosisi yang dilamar: Admin Gudang"
+        }
+      }
+    ]
+  };
+
+  const payload = {
+    object: "whatsapp_business_account",
+    entry: [{
+      changes: [{ field: "messages", value }]
+    }]
+  };
+
+  const rows = extractApplications(payload, "test-hr");
+
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].whatsapp_number, "6281234567890");
+  assert.equal(rows[0].job_title, "Staff Operasional");
+  assert.equal(rows[1].whatsapp_number, "");
+  assert.equal(
+    extractApplications(payload, "different-number").length,
+    0
+  );
 });

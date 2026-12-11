@@ -95,5 +95,7 @@ export interface ApplicantRecord {
   status: ApplicantStatus;
   status_model?: "standard" | "legacy";
   source?: ApplicantSource;
+  major?: string;
+  received_whatsapp?: boolean;
   created_at: string;
 }

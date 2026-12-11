@@ -142,6 +142,8 @@ export function normalizeApplicantRecords(
       status,
       status_model: row.source === "whatsapp" || row.source === "manual" ? "standard" : getApplicantStatusModel(row),
       source: row.source === "whatsapp" || row.source === "manual" ? row.source : "existing",
+      major: text(row.major),
+      received_whatsapp: Boolean(text(row.whatsapp_message_id)),
       created_at: text(row.created_at),
     };
   });
