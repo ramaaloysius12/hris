@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { normalizeJobTitle } from "@/lib/job-titles";
 import type { ApplicantRecord, ApplicantStatus, EmploymentType, JobOpening } from "@/types/database";
 
 export function cn(...inputs: ClassValue[]) {
@@ -124,7 +125,7 @@ export function normalizeApplicantRecords(
   const jobTitles = new Map(jobs.map((job) => [job.id, job.title]));
   const text = (value: unknown) => typeof value === "string" ? value : "";
 
-  return rows.map((row) => {
+  return rows.map((row): ApplicantRecord => {
     const jobId = text(row.job_id) || null;
     const rawStatus = text(row.status);
     const status = Object.prototype.hasOwnProperty.call(APPLICATION_STATUS_LABELS, rawStatus)
@@ -134,12 +135,13 @@ export function normalizeApplicantRecords(
     return {
       id: text(row.id),
       job_id: jobId,
-      job_title: text(row.job_title) || (jobId ? jobTitles.get(jobId) : "") || "Lowongan tidak tersedia",
+      job_title: normalizeJobTitle(text(row.job_title) || (jobId ? jobTitles.get(jobId) : "") || (row.source === "manual" ? "Posisi belum diisi" : "Lowongan tidak tersedia")),
       full_name: text(row.full_name),
       email: text(row.email),
       whatsapp_number: text(row.whatsapp_number) || text(row.phone),
       status,
-      status_model: getApplicantStatusModel(row),
+      status_model: row.source === "whatsapp" || row.source === "manual" ? "standard" : getApplicantStatusModel(row),
+      source: row.source === "whatsapp" || row.source === "manual" ? row.source : "existing",
       created_at: text(row.created_at),
     };
   });

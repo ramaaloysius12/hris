@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
@@ -8,7 +8,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { toast } from "sonner";
 import {
   AlertCircle, ArrowDownToLine, ArrowRight, ArrowUpRight, BriefcaseBusiness,
-  CalendarDays, Check, CheckCircle2, CircleHelp, Clock3, ExternalLink,
+  CalendarDays, Check, CheckCircle2, CircleHelp, ClipboardList, Clock3, ExternalLink, RefreshCw,
   LayoutDashboard, Loader2, LogOut, Mail, MapPin, MessageCircle, Pencil,
   Plus, Power, Search, ShieldCheck, SlidersHorizontal, Trash2, Users,
 } from "lucide-react";
@@ -16,7 +16,7 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { Modal } from "@/components/ui/Modal";
 import { logoutAdminAction } from "@/actions/auth";
 import { createJobAction, deleteJobAction, toggleJobStatusAction, updateJobAction } from "@/actions/jobs";
-import { deleteApplicationAction, updateApplicationStatusAction } from "@/actions/applications";
+import { createManualApplicantAction, deleteApplicationAction, updateApplicationStatusAction, type ManualApplicantInput } from "@/actions/applications";
 import { jobSchema, type JobInput } from "@/lib/validations/recruitment";
 import {
   APPLICATION_STATUS_LABELS, buildWhatsAppUrl, EMPLOYMENT_TYPE_LABELS,
@@ -33,7 +33,7 @@ interface AdminDashboardProps {
   loadError?: string;
 }
 
-type DashboardTab = "overview" | "jobs" | "applicants";
+type DashboardTab = "overview" | "jobs" | "applicants" | "status";
 type JobFilter = "all" | "active" | "inactive" | "expired";
 type DeleteTarget = { kind: "job"; item: JobOpening } | { kind: "applicant"; item: ApplicantRecord };
 
@@ -45,7 +45,10 @@ const NAV_ITEMS = [
   { id: "overview" as const, label: "Ringkasan", icon: LayoutDashboard },
   { id: "jobs" as const, label: "Lowongan", icon: BriefcaseBusiness },
   { id: "applicants" as const, label: "Arsip pelamar", icon: Users },
+  { id: "status" as const, label: "Status lamaran", icon: ClipboardList },
 ];
+const MANUAL_INITIAL: ManualApplicantInput = { full_name: "", job_title: "", email: "", whatsapp_number: "", status: "pending" };
+const SOURCE_LABELS = { existing: "Arsip lama", whatsapp: "Klik WhatsApp", manual: "Input HRD" };
 const STATUS_GROUPS: Record<string, string[]> = {
   new: ["baru", "pending"], process: ["diproses", "screening"],
   interview: ["interview"], offered: ["offered"], accepted: ["diterima", "hired"],
@@ -78,6 +81,7 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
   const [statusFilter, setStatusFilter] = useState<JobFilter>("all");
   const [applicantSearch, setApplicantSearch] = useState("");
   const [applicantFilter, setApplicantFilter] = useState("all");
+  const [manual, setManual] = useState<ManualApplicantInput>(MANUAL_INITIAL);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingJob, setEditingJob] = useState<JobOpening | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
@@ -90,6 +94,15 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
   const { register, handleSubmit, reset, setError, formState: { errors } } = useForm<JobInput>({
     resolver: zodResolver(jobSchema), defaultValues: DEFAULT_JOB,
   });
+
+  // Refresh visible dashboard periodically and on returning to the tab.
+  useEffect(() => {
+    if (isPending || isModalOpen || deleteTarget) return;
+    const refresh = () => { if (document.visibilityState === "visible") router.refresh(); };
+    const timer = window.setInterval(refresh, 15000);
+    window.addEventListener("focus", refresh);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, [router, isPending, isModalOpen, deleteTarget]);
 
   const stats = useMemo(() => ({
     total: jobs.length,
@@ -177,9 +190,14 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
     if (!deleteTarget) return;
     const target = deleteTarget;
     performMutation(
-      () => target.kind === "job" ? deleteJobAction(target.item.id) : deleteApplicationAction(target.item.id),
+      () => target.kind === "job" ? deleteJobAction(target.item.id) : deleteApplicationAction(target.item.id, target.item.source),
       () => setDeleteTarget(null)
     );
+  }
+
+  function saveManual(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    performMutation(() => createManualApplicantAction(manual), () => { setManual(MANUAL_INITIAL); setApplicantSearch(""); setApplicantFilter("all"); });
   }
 
   function handleLogout() {
@@ -193,8 +211,8 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
   function exportApplicants() {
     if (!filteredApplicants.length) return;
     const rows = [
-      ["Nama lengkap", "Posisi", "Email", "WhatsApp", "Status", "Tanggal tercatat"],
-      ...filteredApplicants.map((item) => [item.full_name, item.job_title, item.email, item.whatsapp_number, APPLICATION_STATUS_LABELS[item.status] || item.status, formatDateID(item.created_at)]),
+      ["Nama lengkap", "Posisi", "Email", "WhatsApp", "Status", "Tanggal tercatat", "Sumber"],
+      ...filteredApplicants.map((item) => [item.full_name, item.job_title, item.email, item.whatsapp_number, APPLICATION_STATUS_LABELS[item.status] || item.status, formatDateID(item.created_at), SOURCE_LABELS[item.source ?? "existing"]]),
     ];
     const blob = new Blob(["\uFEFF", rows.map((row) => row.map(csvCell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -213,7 +231,7 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
     return <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-800"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Tayang</span>;
   }
 
-  const currentTitle = activeTab === "overview" ? "Ringkasan" : activeTab === "jobs" ? "Kelola lowongan" : "Arsip pelamar";
+  const currentTitle = activeTab === "overview" ? "Ringkasan" : activeTab === "jobs" ? "Kelola lowongan" : activeTab === "status" ? "Status lamaran" : "Arsip pelamar";
 
   return (
     <div className="min-h-screen bg-[#f8f6f1] text-[#20251f]">
@@ -253,8 +271,8 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
 
         <main id="dashboard-content" className="mx-auto max-w-[1440px] px-5 py-7 sm:px-8 sm:py-9 lg:px-10">
           <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
-            <div><p className="eyebrow text-neutral-500">{activeTab === "overview" ? "Satu ruang, banyak kesempatan" : "Rekrutmen yang lebih terarah"}</p><h1 className="mt-2 text-[28px] font-semibold leading-tight tracking-[-0.04em] sm:text-[34px]">{activeTab === "overview" ? `Halo, ${adminName.split(" ")[0]}.` : currentTitle}</h1><p className="mt-2 max-w-xl text-sm leading-6 text-neutral-500">{activeTab === "overview" ? "Mari siapkan kesempatan berikutnya untuk tim Anda." : activeTab === "jobs" ? "Atur posisi, perbarui informasi, dan kelola lowongan yang ditayangkan." : "Tinjau dan kelola data pelamar yang sudah tercatat sebelumnya."}</p></div>
-            {activeTab === "applicants" ? <button type="button" onClick={exportApplicants} disabled={!filteredApplicants.length} className="btn-secondary shrink-0"><ArrowDownToLine className="h-4 w-4" />Ekspor CSV</button> : <button type="button" onClick={openCreateModal} disabled={isPending} className="btn-primary shrink-0"><Plus className="h-4 w-4" />Tambah lowongan</button>}
+            <div><p className="eyebrow text-neutral-500">{activeTab === "overview" ? "Satu ruang, banyak kesempatan" : "Rekrutmen yang lebih terarah"}</p><h1 className="mt-2 text-[28px] font-semibold leading-tight tracking-[-0.04em] sm:text-[34px]">{activeTab === "overview" ? `Halo, ${adminName.split(" ")[0]}.` : currentTitle}</h1><p className="mt-2 max-w-xl text-sm leading-6 text-neutral-500">{activeTab === "overview" ? "Mari siapkan kesempatan berikutnya untuk tim Anda." : activeTab === "jobs" ? "Atur posisi, perbarui informasi, dan kelola lowongan yang ditayangkan." : "Tinjau dan kelola data kandidat yang tercatat di sistem."}</p></div>
+            {activeTab === "applicants" ? <button type="button" onClick={exportApplicants} disabled={!filteredApplicants.length} className="btn-secondary shrink-0"><ArrowDownToLine className="h-4 w-4" />Ekspor CSV</button> : activeTab === "status" ? null : <button type="button" onClick={openCreateModal} disabled={isPending} className="btn-primary shrink-0"><Plus className="h-4 w-4" />Tambah lowongan</button>}
           </div>
 
           {loadError && <div role="alert" className="mt-6 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><div className="flex-1">{loadError}</div><button type="button" disabled={isPending} onClick={() => startTransition(() => router.refresh())} className="shrink-0 font-semibold underline underline-offset-4">Muat ulang</button></div>}
@@ -275,7 +293,7 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
                 {jobs.length ? <div className="divide-y divide-neutral-100">{jobs.slice(0, 5).map((job) => <button key={job.id} type="button" disabled={isPending} onClick={() => openEditModal(job)} className="flex w-full items-center gap-3 px-5 py-4 text-left transition hover:bg-neutral-50 sm:px-6"><span className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-neutral-200/80 bg-[#f8f6f1] sm:flex"><BriefcaseBusiness className="h-4 w-4 text-neutral-500" /></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{job.title}</span><span className="mt-1 block truncate text-xs text-neutral-400">{job.department} · {job.location}</span></span>{jobBadge(job)}<ArrowUpRight className="hidden h-4 w-4 text-neutral-300 sm:block" /></button>)}</div> : <div className="px-6 py-12 text-center"><BriefcaseBusiness className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 text-sm font-semibold">Siapkan lowongan pertama Anda</h3><p className="mt-2 text-xs leading-6 text-neutral-500">Tambahkan posisi untuk ditampilkan di portal karier.</p><button type="button" onClick={openCreateModal} className="mt-5 text-sm font-semibold text-brand-600">Tambah lowongan <span aria-hidden="true">→</span></button></div>}
               </section>
               <section className="relative flex flex-col overflow-hidden rounded-2xl bg-[#20251f] p-6 text-white sm:p-7">
-                <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.17em] text-[#f3c64d]"><MessageCircle className="h-4 w-4" />Lamaran melalui WhatsApp</div><h2 className="mt-5 max-w-xs text-2xl font-medium leading-tight tracking-[-0.03em]">Percakapan pertama,<br />kesempatan berikutnya.</h2><p className="mt-4 text-sm leading-7 text-white/60">Pelamar memilih posisi, mengisi nama dan jurusan, lalu mengirimkan lamaran serta CV ke WhatsApp HRD.</p><div className="my-6 h-px bg-white/10" /><p className="text-xs leading-6 text-white/50">Percakapan WhatsApp tidak otomatis tercatat di arsip pelamar pada dashboard.</p><div className="relative z-10 mt-auto pt-6">{hasHrWhatsapp ? <a href={buildWhatsAppUrl(normalizedPhone, `Halo Tim HRD ${companyName}.`)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-4 py-2.5 text-xs font-medium transition hover:bg-white/10"><MessageCircle className="h-4 w-4" />Buka WhatsApp HRD<ArrowUpRight className="h-3.5 w-3.5" /></a> : <span className="inline-flex items-center gap-2 rounded-lg bg-white/5 px-3 py-2 text-xs text-amber-200"><CircleHelp className="h-4 w-4" />Nomor HRD belum tersedia</span>}</div><div aria-hidden="true" className="pointer-events-none absolute -bottom-28 -right-24 h-64 w-64 rounded-full border border-white/5" />
+                <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.17em] text-[#f3c64d]"><MessageCircle className="h-4 w-4" />Lamaran melalui WhatsApp</div><h2 className="mt-5 max-w-xs text-2xl font-medium leading-tight tracking-[-0.03em]">Percakapan pertama,<br />kesempatan berikutnya.</h2><p className="mt-4 text-sm leading-7 text-white/60">Pelamar memilih satu posisi, mengisi data kontak dan jurusan, lalu melanjutkan lamaran serta CV melalui WhatsApp HRD.</p><div className="my-6 h-px bg-white/10" /><p className="text-xs leading-6 text-white/50">Data kandidat tercatat saat tombol WhatsApp ditekan. Pengiriman pesan dan CV tetap dilakukan di WhatsApp.</p><div className="relative z-10 mt-auto pt-6">{hasHrWhatsapp ? <a href={buildWhatsAppUrl(normalizedPhone, `Halo Tim HRD ${companyName}.`)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-4 py-2.5 text-xs font-medium transition hover:bg-white/10"><MessageCircle className="h-4 w-4" />Buka WhatsApp HRD<ArrowUpRight className="h-3.5 w-3.5" /></a> : <span className="inline-flex items-center gap-2 rounded-lg bg-white/5 px-3 py-2 text-xs text-amber-200"><CircleHelp className="h-4 w-4" />Nomor HRD belum tersedia</span>}</div><div aria-hidden="true" className="pointer-events-none absolute -bottom-28 -right-24 h-64 w-64 rounded-full border border-white/5" />
               </section>
             </div>
             <section className="mt-6 rounded-2xl border border-neutral-200/80 bg-white p-5 sm:p-6"><div className="flex flex-wrap items-center justify-between gap-4"><div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-50 text-brand-600"><Users className="h-5 w-5" /></span><div><h2 className="text-sm font-semibold">Lanjutkan meninjau arsip pelamar</h2><p className="mt-1 text-xs leading-5 text-neutral-500">{stats.newApplicants ? `${stats.newApplicants} data pelamar berstatus baru menunggu peninjauan.` : "Lihat data yang tercatat dan perbarui progres seleksinya."}</p></div></div><button type="button" onClick={() => setActiveTab("applicants")} className="btn-secondary !py-2.5 !text-xs">Buka arsip<ArrowRight className="h-3.5 w-3.5" /></button></div></section>
@@ -289,17 +307,32 @@ export function AdminDashboard({ admin, companyName, hrWhatsapp, jobs, applicant
             </div>
           </section>}
 
-          {activeTab === "applicants" && <section className="mt-7">
-            <div className="mb-6 flex items-start gap-3 rounded-xl border border-amber-200/70 bg-[#fff8e5] px-4 py-3.5"><MessageCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" /><p className="text-xs leading-6 text-amber-900">Halaman ini menampilkan data pelamar yang sudah tercatat. Lamaran baru melalui WhatsApp diterima di chat HRD dan tidak otomatis muncul di sini.</p></div>
+          {activeTab === "status" && <section className="mt-7 rounded-2xl border border-neutral-200 bg-white p-5 sm:p-6">
+            <h2 className="font-semibold">Tambah pelamar secara manual</h2>
+            <p className="mt-2 text-xs leading-5 text-neutral-500">Cari nama pada daftar di bawah terlebih dahulu. Jika belum tercatat, isi nama dan statusnya di sini. Email, WhatsApp, dan posisi boleh dikosongkan jika belum diketahui.</p>
+            <form onSubmit={saveManual} className="mt-5">
+              <fieldset disabled={isPending} className="grid gap-4 sm:grid-cols-2">
+                <label className="text-xs font-semibold">Nama pelamar *<input className="app-input mt-2" required minLength={2} maxLength={100} value={manual.full_name} onChange={(e) => setManual((old) => ({ ...old, full_name: e.target.value }))} placeholder="Nama lengkap" /></label>
+                <label className="text-xs font-semibold">Posisi<input className="app-input mt-2" list="manual-positions" maxLength={140} value={manual.job_title} onChange={(e) => setManual((old) => ({ ...old, job_title: e.target.value }))} placeholder="Pilih atau ketik satu posisi" /><datalist id="manual-positions">{jobs.map((job) => <option key={job.id} value={job.title} />)}</datalist></label>
+                <label className="text-xs font-semibold">Email<input className="app-input mt-2" type="email" maxLength={254} value={manual.email} onChange={(e) => setManual((old) => ({ ...old, email: e.target.value }))} placeholder="nama@email.com" /></label>
+                <label className="text-xs font-semibold">Nomor WhatsApp<input className="app-input mt-2" type="tel" maxLength={40} value={manual.whatsapp_number} onChange={(e) => setManual((old) => ({ ...old, whatsapp_number: e.target.value }))} placeholder="08xxxxxxxxxx" /></label>
+                <label className="text-xs font-semibold">Status lamaran *<select className="app-select mt-2" value={manual.status} onChange={(e) => setManual((old) => ({ ...old, status: e.target.value as ManualApplicantInput["status"] }))}>{getApplicantStatusOptions({ status: "pending", status_model: "standard" }).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+              </fieldset>
+              <button type="submit" disabled={isPending} className="btn-primary mt-5"><Plus className="h-4 w-4" />Simpan pelamar</button>
+            </form>
+          </section>}
+
+          {(activeTab === "applicants" || activeTab === "status") && <section className="mt-7">
+            <div className="mb-6 flex items-start gap-3 rounded-xl border border-amber-200/70 bg-[#fff8e5] px-4 py-3.5"><MessageCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" /><p className="text-xs leading-6 text-amber-900">Data kandidat disimpan saat klik Lanjut ke WhatsApp. Sumber Klik WhatsApp bukan bukti pesan sudah dikirim. Daftar diperbarui otomatis setiap 15 detik saat halaman aktif.</p></div>
             <div className="mb-5 flex flex-col gap-3 sm:flex-row"><div className="relative flex-1"><Search aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" /><input aria-label="Cari arsip pelamar" type="search" value={applicantSearch} onChange={(event) => setApplicantSearch(event.target.value)} placeholder="Cari nama, posisi, email, atau WhatsApp..." className="app-input !pl-10" /></div><select aria-label="Filter status pelamar" value={applicantFilter} onChange={(event) => setApplicantFilter(event.target.value)} className="app-select sm:!w-48"><option value="all">Semua status</option><option value="new">Baru</option><option value="process">Diproses</option><option value="interview">Interview</option><option value="offered">Penawaran</option><option value="accepted">Diterima</option><option value="rejected">Ditolak</option></select></div>
-            <div className="overflow-hidden rounded-2xl border border-neutral-200/80 bg-white"><div className="flex items-center justify-between border-b border-neutral-100 px-5 py-4"><h2 className="text-sm font-semibold">Data pelamar <span className="ml-1 rounded-md bg-neutral-100 px-2 py-0.5 text-xs text-neutral-500">{filteredApplicants.length}</span></h2><span className="text-xs text-neutral-400">Ekspor mengikuti filter</span></div>
+            <div className="overflow-hidden rounded-2xl border border-neutral-200/80 bg-white"><div className="flex items-center justify-between border-b border-neutral-100 px-5 py-4"><h2 className="text-sm font-semibold">Data pelamar <span className="ml-1 rounded-md bg-neutral-100 px-2 py-0.5 text-xs text-neutral-500">{filteredApplicants.length}</span></h2><span className="text-xs text-neutral-400">Ekspor mengikuti filter</span><button type="button" disabled={isPending} onClick={() => startTransition(() => router.refresh())} className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600"><RefreshCw className="h-3.5 w-3.5" />Muat ulang</button></div>
               {filteredApplicants.length ? <div className="divide-y divide-neutral-100">{filteredApplicants.map((item) => {
                 const phone = normalizeWhatsAppNumber(item.whatsapp_number || "");
                 const canChat = /^\d{8,15}$/.test(phone);
                 const chatUrl = canChat ? buildWhatsAppUrl(phone, `Halo ${item.full_name}, kami dari Tim HRD ${companyName} terkait lamaran Anda untuk posisi ${item.job_title}.`) : "";
                 const statusOptions = getApplicantStatusOptions(item);
-                return <article key={item.id} className="p-5 sm:p-6"><div className="flex items-start gap-3.5"><div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f5eee2] text-sm font-semibold text-[#82704e]">{item.full_name?.slice(0, 1).toUpperCase() || "P"}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="break-words text-sm font-semibold">{item.full_name}</h3><span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-medium ring-1 ring-inset ${statusTone(item.status)}`}>{APPLICATION_STATUS_LABELS[item.status] || item.status}</span></div><p className="mt-1 break-words text-xs font-medium text-brand-600">{item.job_title || "Posisi tidak tersedia"}</p><div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-neutral-500">{item.email && <a href={`mailto:${item.email}`} className="inline-flex max-w-full items-center gap-1.5 rounded-sm hover:text-brand-600"><Mail className="h-3.5 w-3.5 shrink-0 text-neutral-400" /><span className="break-all">{item.email}</span></a>}{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-sm hover:text-emerald-700"><MessageCircle className="h-3.5 w-3.5 text-neutral-400" />+{phone}</a>}<span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 text-neutral-400" />{formatDateID(item.created_at)}</span></div></div></div><div className="mt-5 flex flex-wrap items-center gap-2 sm:ml-[54px]"><label className="sr-only" htmlFor={`status-${item.id}`}>Status lamaran {item.full_name}</label><select id={`status-${item.id}`} value={item.status} onChange={(event) => performMutation(() => updateApplicationStatusAction(item.id, event.target.value))} disabled={isPending} className="app-select !w-auto !py-2 !text-xs">{!statusOptions.some((option) => option.value === item.status) && <option value={item.status} disabled>{APPLICATION_STATUS_LABELS[item.status] || item.status}</option>}{statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"><MessageCircle className="h-3.5 w-3.5" />Hubungi pelamar<ArrowUpRight className="h-3.5 w-3.5" /></a>}<button type="button" disabled={isPending} onClick={() => { setActionError(null); setDeleteTarget({ kind: "applicant", item }); }} aria-label={`Hapus data ${item.full_name}`} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />Hapus</button></div></article>;
-              })}</div> : <div className="px-6 py-16 text-center"><Users className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 font-semibold">{applicants.length ? "Pelamar tidak ditemukan" : "Arsip pelamar masih kosong"}</h3><p className="mx-auto mt-2 max-w-md text-sm leading-6 text-neutral-500">{applicants.length ? "Coba nama atau status yang lain." : "Data yang telah tercatat akan ditampilkan di sini. Periksa WhatsApp HRD untuk lamaran baru."}</p>{applicants.length > 0 && <button type="button" onClick={() => { setApplicantSearch(""); setApplicantFilter("all"); }} className="mt-5 text-sm font-semibold text-brand-600">Reset pencarian</button>}</div>}
+                return <article key={`${item.source ?? "existing"}-${item.id}`} className="p-5 sm:p-6"><div className="flex items-start gap-3.5"><div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f5eee2] text-sm font-semibold text-[#82704e]">{item.full_name?.slice(0, 1).toUpperCase() || "P"}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="break-words text-sm font-semibold">{item.full_name}</h3><span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-medium ring-1 ring-inset ${statusTone(item.status)}`}>{APPLICATION_STATUS_LABELS[item.status] || item.status}</span></div><p className="mt-1 break-words text-xs font-medium text-brand-600">{item.job_title || "Posisi tidak tersedia"} · {SOURCE_LABELS[item.source ?? "existing"]}</p><div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-neutral-500">{item.email && <a href={`mailto:${item.email}`} className="inline-flex max-w-full items-center gap-1.5 rounded-sm hover:text-brand-600"><Mail className="h-3.5 w-3.5 shrink-0 text-neutral-400" /><span className="break-all">{item.email}</span></a>}{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-sm hover:text-emerald-700"><MessageCircle className="h-3.5 w-3.5 text-neutral-400" />+{phone}</a>}<span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 text-neutral-400" />{formatDateID(item.created_at)}</span></div></div></div><div className="mt-5 flex flex-wrap items-center gap-2 sm:ml-[54px]"><label className="sr-only" htmlFor={`status-${item.id}`}>Status lamaran {item.full_name}</label><select id={`status-${item.id}`} value={item.status} onChange={(event) => performMutation(() => updateApplicationStatusAction(item.id, event.target.value, item.source))} disabled={isPending} className="app-select !w-auto !py-2 !text-xs">{!statusOptions.some((option) => option.value === item.status) && <option value={item.status} disabled>{APPLICATION_STATUS_LABELS[item.status] || item.status}</option>}{statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{canChat && <a href={chatUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"><MessageCircle className="h-3.5 w-3.5" />Hubungi pelamar<ArrowUpRight className="h-3.5 w-3.5" /></a>}<button type="button" disabled={isPending} onClick={() => { setActionError(null); setDeleteTarget({ kind: "applicant", item }); }} aria-label={`Hapus data ${item.full_name}`} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />Hapus</button></div></article>;
+              })}</div> : <div className="px-6 py-16 text-center"><Users className="mx-auto h-8 w-8 text-neutral-300" /><h3 className="mt-4 font-semibold">{applicants.length ? "Pelamar tidak ditemukan" : "Arsip pelamar masih kosong"}</h3><p className="mx-auto mt-2 max-w-md text-sm leading-6 text-neutral-500">{applicants.length ? "Coba nama atau status yang lain." : "Kandidat akan muncul setelah mengisi form dan melanjutkan ke WhatsApp, atau setelah ditambahkan oleh HRD."}</p>{applicants.length > 0 && <button type="button" onClick={() => { setApplicantSearch(""); setApplicantFilter("all"); }} className="mt-5 text-sm font-semibold text-brand-600">Reset pencarian</button>}</div>}
             </div>
           </section>}
           <footer className="mt-10 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-5 text-[11px] text-neutral-400"><span>{companyName} · Ruang HR</span><span>Rekrutmen dimulai dari kesempatan.</span></footer>

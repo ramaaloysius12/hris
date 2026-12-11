@@ -20,6 +20,8 @@ const quickInput = {
   job_id: ID,
   full_name: "  Rama   Pratama  ",
   major: "Teknik Komputer & Jaringan",
+  email: " Rama@Example.com ",
+  whatsapp_number: "081234567891",
   job_title: "Admin Gudang",
 };
 const activeJob = {
@@ -29,7 +31,7 @@ const activeJob = {
   deadline: null,
 };
 const jobResponse = (overrides = {}) => ({ data: { ...activeJob, ...overrides }, error: null });
-const hasMutation = (query) => ["insert", "update", "delete"].some((method) => method in query);
+const hasMutation = (query) => ["insert", "update", "delete", "rpc"].some((method) => method in query);
 const jobInput = {
   title: "Staff Admin",
   department: "Operasional",
@@ -56,6 +58,7 @@ function createHarness() {
     clientCalls: 0,
     signOutCalls: 0,
     responses: [],
+    rpcError: null,
     queries: [],
     invalidations: [],
   };
@@ -68,6 +71,10 @@ function createHarness() {
         getUser: async () => ({ data: { user: state.user }, error: state.authError }),
         signInWithPassword: async () => ({ data: { user: state.user }, error: state.authError }),
         signOut: async () => { state.signOutCalls++; return { error: null }; },
+      },
+      async rpc(name, args) {
+        state.queries.push({ rpc: name, args });
+        return { error: state.rpcError };
       },
       from(table) {
         const query = { table };
@@ -130,7 +137,7 @@ function createHarness() {
   return { state, load };
 }
 
-test("WhatsApp application contains normalized name, major and selected position, without a DB write", async () => {
+test("WhatsApp application writes normalized contact and selected position before returning URL", async () => {
   const h = createHarness();
   const { submitQuickApplicationAction } = h.load("src/actions/applications.ts");
   h.state.responses = [jobResponse()];
@@ -145,12 +152,17 @@ test("WhatsApp application contains normalized name, major and selected position
   assert.match(message, /Posisi yang dilamar: Admin Gudang/);
   assert.match(message, /Hormat saya,\nRama Pratama$/);
   assert.equal(h.state.clientCalls, 1);
-  assert.equal(h.state.queries.length, 1);
+  assert.equal(h.state.queries.length, 2);
   assert.equal(h.state.queries[0].table, "job_openings");
   assert.deepEqual(plain(h.state.queries[0].eq), ["id", ID]);
-  assert.ok(h.state.queries.every((query) => !hasMutation(query)));
+  assert.deepEqual(plain(h.state.queries[1]), { rpc: "record_whatsapp_application", args: {
+    p_job_id: ID, p_job_title: "Admin Gudang", p_full_name: "Rama Pratama",
+    p_email: "rama@example.com", p_whatsapp_number: "6281234567891", p_major: "Teknik Komputer & Jaringan",
+  }});
+  assert.match(message, /Email: rama@example.com/);
+  assert.match(message, /WhatsApp: \+6281234567891/);
   assert.equal(h.state.responses.length, 0);
-  assert.equal(h.state.invalidations.length, 0);
+  assert.equal(h.state.invalidations.length, 2);
 });
 
 test("Quick apply rejects malformed, missing and overlong input", async () => {
@@ -159,7 +171,8 @@ test("Quick apply rejects malformed, missing and overlong input", async () => {
   const invalid = [null, undefined, { ...quickInput, full_name: "" },
     { ...quickInput, major: 123 }, { ...quickInput, major: "x".repeat(101) },
     { ...quickInput, job_id: "invalid" }, { ...quickInput, job_id: null },
-    { ...quickInput, job_id: undefined }, { ...quickInput, job_title: "" }];
+    { ...quickInput, job_id: undefined }, { ...quickInput, job_title: "" },
+    { ...quickInput, email: "bad" }, { ...quickInput, whatsapp_number: "123" }, { ...quickInput, email: undefined }];
   for (const input of invalid) {
     const result = await submitQuickApplicationAction(input);
     assert.equal(result.success, false);
@@ -206,7 +219,7 @@ test("Legacy database titles produce exactly one selected position in WhatsApp",
       [`Posisi yang dilamar: ${selectedTitle}`]);
     assert.match(message, /Jurusan: Teknik Komputer & Jaringan/);
   }
-  assert.ok(h.state.queries.every((query) => !hasMutation(query)));
+  assert.equal(h.state.queries.filter((query) => query.rpc === "record_whatsapp_application").length, cases.length);
   assert.equal(h.state.responses.length, 0);
 });
 
@@ -436,4 +449,49 @@ test("Legacy job action entry point delegates create and edit to the validated i
   h.state.responses = [{ data: { id: ID }, error: null }];
   assert.equal((await a.saveJobOpeningAction({ ...jobInput, id: ID })).success, true);
   assert.ok(h.state.queries.at(-1).update);
+});
+
+
+test("Failed archive write never returns a WhatsApp URL", async () => {
+  const h = createHarness();
+  const a = h.load("src/actions/applications.ts");
+  h.state.responses = [jobResponse()];
+  h.state.rpcError = { code: "42501", message: "internal database detail" };
+  const result = await a.submitQuickApplicationAction(quickInput);
+  assert.equal(result.success, false);
+  assert.equal(result.data, undefined);
+  assert.equal(h.state.invalidations.length, 0);
+  assert.ok(!result.message.includes("internal database detail"));
+});
+
+test("Manual candidate input requires admin and saves a selected status", async () => {
+  const h = createHarness();
+  const a = h.load("src/actions/applications.ts");
+  const manual = { full_name: "  Rina   Putri ", job_title: "Staff Operasional", email: "", whatsapp_number: "", status: "interview" };
+  h.state.denyAdmin = true;
+  await assert.rejects(a.createManualApplicantAction(manual), /ACCESS_DENIED/);
+  assert.equal(h.state.clientCalls, 0);
+  h.state.denyAdmin = false;
+  h.state.responses = [{ data: { id: ID }, error: null }];
+  assert.equal((await a.createManualApplicantAction(manual)).success, true);
+  assert.equal(h.state.queries[0].table, "whatsapp_applications");
+  assert.deepEqual(plain(h.state.queries[0].insert), [{ ...manual, full_name: "Rina Putri", source: "manual" }]);
+  assert.equal((await a.createManualApplicantAction({ ...manual, status: "invalid" })).success, false);
+});
+
+test("New archive records retain standard status and use the new table for updates and deletes", async () => {
+  const h = createHarness();
+  const u = h.load("src/lib/utils.ts");
+  const a = h.load("src/actions/applications.ts");
+  const record = { id: ID, source: "whatsapp", whatsapp_number: "6281234567891", status: "pending", job_title: "Staff Operasional" };
+  const [normalized] = u.normalizeApplicantRecords([record], []);
+  assert.equal(normalized.status_model, "standard");
+  assert.equal(normalized.source, "whatsapp");
+  h.state.responses = [{ data: record, error: null }, { data: { id: ID }, error: null }];
+  assert.equal((await a.updateApplicationStatusAction(ID, "interview", "whatsapp")).success, true);
+  assert.equal(h.state.queries.at(-1).table, "whatsapp_applications");
+  assert.equal(h.state.queries.at(-1).update[0].status, "interview");
+  h.state.responses = [{ data: { id: ID }, error: null }];
+  assert.equal((await a.deleteApplicationAction(ID, "manual")).success, true);
+  assert.equal(h.state.queries.at(-1).table, "whatsapp_applications");
 });

@@ -11,27 +11,42 @@ export default async function AdminDashboardPage() {
   const admin = await requireHrAdmin();
   const supabase = await createClient();
 
-  const [{ data: jobsData, error: jobsError }, { data: applicantsData, error: applicantsError }] = await Promise.all([
+  // Supabase normally limits results per request; keep every archived candidate visible.
+  async function readArchive(table: "applications" | "whatsapp_applications") {
+    const rows: Record<string, unknown>[] = [];
+    const pageSize = 500;
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase.from(table).select("*")
+        .order("created_at", { ascending: false }).order("id", { ascending: false })
+        .range(offset, offset + pageSize - 1);
+      if (error) return { data: rows, error };
+      rows.push(...(data ?? []));
+      if (!data || data.length < pageSize) return { data: rows, error: null };
+    }
+  }
+
+  const [{ data: jobsData, error: jobsError }, { data: applicantsData, error: applicantsError }, { data: whatsappData, error: whatsappError }] = await Promise.all([
     supabase
       .from("job_openings")
       .select("*")
       .order("created_at", { ascending: false }),
-    supabase
-      .from("applications")
-      .select("*")
-      .order("created_at", { ascending: false }),
+    readArchive("applications"),
+    readArchive("whatsapp_applications"),
   ]);
 
   const jobs = ((jobsData ?? []) as JobOpening[]).map((job) => ({
     ...job,
     title: normalizeJobTitle(job.title),
   }));
-  const applicants = normalizeApplicantRecords(applicantsData ?? [], jobs);
-  const loadError = jobsError || applicantsError
-    ? "Sebagian data belum dapat dimuat. Muat ulang halaman untuk mencoba kembali."
-    : undefined;
-  if (jobsError || applicantsError) {
-    console.error("[AdminDashboardPage] Query failed:", jobsError?.code, applicantsError?.code);
+  const applicants = normalizeApplicantRecords([...(applicantsData ?? []).map((row) => ({ ...row, source: "existing" })), ...(whatsappData ?? [])], jobs)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const loadError = whatsappError?.code === "PGRST205" || whatsappError?.code === "42P01"
+    ? "Arsip WhatsApp belum tersedia. Jalankan migrasi 20261211_whatsapp_archive.sql di Supabase SQL Editor."
+    : jobsError || applicantsError || whatsappError
+      ? "Sebagian data belum dapat dimuat. Muat ulang halaman untuk mencoba kembali."
+      : undefined;
+  if (jobsError || applicantsError || whatsappError) {
+    console.error("[AdminDashboardPage] Query failed:", jobsError?.code, applicantsError?.code, whatsappError?.code);
   }
   const companyName =
     process.env.NEXT_PUBLIC_COMPANY_NAME || "CV Kunikita Persada";

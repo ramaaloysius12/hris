@@ -83,6 +83,8 @@ export type ApplicantStatus =
   | "ditolak"
   | "unknown";
 
+export type ApplicantSource = "existing" | "whatsapp" | "manual";
+
 export interface ApplicantRecord {
   id: string;
   job_id: string | null;
@@ -92,5 +94,6 @@ export interface ApplicantRecord {
   whatsapp_number: string;
   status: ApplicantStatus;
   status_model?: "standard" | "legacy";
+  source?: ApplicantSource;
   created_at: string;
 }

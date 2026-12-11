@@ -9,12 +9,17 @@ import {
   isValidISODate, normalizeWhatsAppNumber, todayInJakarta,
 } from "@/lib/utils";
 import { isSingleJobTitle, normalizeJobTitle, SINGLE_POSITION_ERROR } from "@/lib/job-titles";
-import type { ActionResult, ApplicantStatus } from "@/types/database";
+import type { ActionResult, ApplicantStatus, ApplicantSource } from "@/types/database";
 
 const singleLine = (label: string, maximum: number) => z.string()
   .max(1000, `${label} terlalu panjang.`)
   .transform((value) => value.replace(/\s+/g, " ").trim())
   .pipe(z.string().min(2, `${label} minimal 2 karakter.`).max(maximum, `${label} maksimal ${maximum} karakter.`));
+
+const emailSchema = z.string().trim().max(254).email("Format email tidak valid.").transform((value) => value.toLowerCase());
+const phoneSchema = z.string().trim().max(40).transform(normalizeWhatsAppNumber)
+  .refine((value) => /^628[1-9][0-9]{7,11}$/.test(value), "Masukkan nomor WhatsApp Indonesia yang valid.");
+const standardStatusSchema = z.enum(["pending", "screening", "interview", "offered", "hired", "rejected"]);
 
 const quickApplySchema = z.object({
   job_id: z.string().uuid("Pilih satu lowongan yang valid."),
@@ -22,6 +27,8 @@ const quickApplySchema = z.object({
     .refine(isSingleJobTitle, SINGLE_POSITION_ERROR),
   full_name: singleLine("Nama lengkap", 100),
   major: singleLine("Jurusan", 100),
+  email: emailSchema,
+  whatsapp_number: phoneSchema,
 });
 
 export type QuickApplyInput = {
@@ -29,6 +36,8 @@ export type QuickApplyInput = {
   job_title: string;
   full_name: string;
   major: string;
+  email: string;
+  whatsapp_number: string;
 };
 
 export async function submitQuickApplicationAction(
@@ -88,13 +97,28 @@ export async function submitQuickApplicationAction(
         message: "Nama posisi telah diperbarui. Muat ulang halaman, lalu pilih kembali satu posisi yang ingin dilamar.",
       };
     }
+    // Save before redirecting. The RPC validates the job again, writes only a
+    // pending WhatsApp record, and never exposes another candidate's data.
+    const { error: archiveError } = await supabase.rpc("record_whatsapp_application", {
+      p_job_id: parsed.data.job_id,
+      p_job_title: jobTitle,
+      p_full_name: parsed.data.full_name,
+      p_email: parsed.data.email,
+      p_whatsapp_number: parsed.data.whatsapp_number,
+      p_major: parsed.data.major,
+    });
+    if (archiveError) {
+      console.error("[submitQuickApplicationAction:archive]", archiveError.code);
+      return { success: false, message: "Data lamaran belum tersimpan. Silakan coba kembali atau hubungi HRD." };
+    }
   } catch {
     console.error("[submitQuickApplicationAction:job] Lowongan belum dapat diperiksa.");
     return { success: false, message: "Lowongan belum dapat diperiksa. Silakan coba lagi." };
   }
 
   const companyName = process.env.NEXT_PUBLIC_COMPANY_NAME?.trim() || "CV Kunikita Persada";
-  const { full_name: fullName, major } = parsed.data;
+  const { full_name: fullName, major, email, whatsapp_number } = parsed.data;
+  revalidateApplications();
   const message = `Yth. Bapak/Ibu HRD
 ${companyName}
 
@@ -104,6 +128,8 @@ Saya bermaksud mengajukan lamaran pekerjaan di ${companyName} dengan data sebaga
 
 Nama lengkap: ${fullName}
 Jurusan: ${major}
+Email: ${email}
+WhatsApp: +${whatsapp_number}
 Posisi yang dilamar: ${jobTitle}
 
 Saya bersedia mengikuti proses seleksi sesuai ketentuan perusahaan. Saya siap mengirimkan CV dan dokumen pendukung yang diperlukan melalui WhatsApp ini.
@@ -115,7 +141,7 @@ ${fullName}`;
 
   return {
     success: true,
-    message: "Pesan lamaran siap. Periksa pesan lalu tekan Kirim di WhatsApp.",
+    message: "Data tercatat. Periksa pesan lalu tekan Kirim di WhatsApp.",
     data: { whatsappUrl: `https://wa.me/${phone}?text=${encodeURIComponent(message)}` },
   };
 }
@@ -127,17 +153,19 @@ function revalidateApplications() {
 
 export async function updateApplicationStatusAction(
   id: string,
-  status: string
+  status: string,
+  source: ApplicantSource = "existing"
 ): Promise<ActionResult> {
   await requireHrAdmin();
-  if (!z.string().uuid().safeParse(id).success || typeof status !== "string") {
+  if (!z.string().uuid().safeParse(id).success || typeof status !== "string" || !["existing", "whatsapp", "manual"].includes(source)) {
     return { success: false, message: "Data pelamar atau status tidak valid." };
   }
 
   const supabase = await createClient();
-  // Read the existing row shape; no schema changes or invented columns are needed.
+  const table = source === "existing" ? "applications" : "whatsapp_applications";
+  // Preserve the existing status model for older records.
   const { data: current, error: readError } = await supabase
-    .from("applications").select("*").eq("id", id).maybeSingle();
+    .from(table).select("*").eq("id", id).maybeSingle();
   if (readError) {
     console.error("[updateApplicationStatusAction:read]", readError.code);
     return { success: false, message: "Data pelamar belum dapat dibaca. Silakan coba lagi." };
@@ -146,14 +174,14 @@ export async function updateApplicationStatusAction(
 
   const options = getApplicantStatusOptions({
     status: current.status as ApplicantStatus,
-    status_model: getApplicantStatusModel(current),
+    status_model: source === "existing" ? getApplicantStatusModel(current) : "standard",
   });
   if (!options.some((option) => option.value === status)) {
     return { success: false, message: "Status tidak sesuai dengan data pelamar ini." };
   }
 
   const { data, error } = await supabase
-    .from("applications").update({ status }).eq("id", id).select("id").maybeSingle();
+    .from(table).update(source === "existing" ? { status } : { status, updated_at: new Date().toISOString() }).eq("id", id).select("id").maybeSingle();
   if (error) {
     console.error("[updateApplicationStatusAction]", error.code);
     return { success: false, message: "Gagal memperbarui status pelamar." };
@@ -164,15 +192,15 @@ export async function updateApplicationStatusAction(
   return { success: true, message: "Status pelamar diperbarui." };
 }
 
-export async function deleteApplicationAction(id: string): Promise<ActionResult> {
+export async function deleteApplicationAction(id: string, source: ApplicantSource = "existing"): Promise<ActionResult> {
   await requireHrAdmin();
-  if (!z.string().uuid().safeParse(id).success) {
+  if (!z.string().uuid().safeParse(id).success || !["existing", "whatsapp", "manual"].includes(source)) {
     return { success: false, message: "ID pelamar tidak valid." };
   }
 
   const supabase = await createClient();
   const { data, error } = await supabase
-    .from("applications").delete().eq("id", id).select("id").maybeSingle();
+    .from(source === "existing" ? "applications" : "whatsapp_applications").delete().eq("id", id).select("id").maybeSingle();
   if (error) {
     console.error("[deleteApplicationAction]", error.code);
     return { success: false, message: "Gagal menghapus data pelamar." };
@@ -181,4 +209,39 @@ export async function deleteApplicationAction(id: string): Promise<ActionResult>
 
   revalidateApplications();
   return { success: true, message: "Data pelamar dihapus." };
+}
+
+
+const manualApplicantSchema = z.object({
+  full_name: singleLine("Nama lengkap", 100),
+  job_title: z.string().trim().max(140).refine((value) => value === "" || isSingleJobTitle(value), SINGLE_POSITION_ERROR),
+  email: z.union([z.literal(""), emailSchema]),
+  whatsapp_number: z.union([z.literal(""), phoneSchema]),
+  status: standardStatusSchema,
+});
+
+export type ManualApplicantInput = z.input<typeof manualApplicantSchema>;
+
+export async function createManualApplicantAction(input: ManualApplicantInput): Promise<ActionResult> {
+  await requireHrAdmin();
+  const parsed = manualApplicantSchema.safeParse(input);
+  if (!parsed.success) {
+    const fieldErrors = parsed.error.flatten().fieldErrors;
+    return { success: false, message: Object.values(fieldErrors).flat()[0] || "Periksa data pelamar.", fieldErrors };
+  }
+  try {
+    const supabase = await createClient();
+    const { error } = await supabase.from("whatsapp_applications").insert({
+      ...parsed.data,
+      source: "manual",
+    }).select("id").single();
+    if (error) {
+      console.error("[createManualApplicantAction]", error.code);
+      return { success: false, message: "Data pelamar manual belum tersimpan." };
+    }
+    revalidateApplications();
+    return { success: true, message: "Pelamar dan status lamaran berhasil ditambahkan." };
+  } catch {
+    return { success: false, message: "Data pelamar manual belum tersimpan. Coba kembali." };
+  }
 }
